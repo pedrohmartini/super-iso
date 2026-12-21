@@ -24,6 +24,12 @@ pub enum Error {
 
     #[error("a imagem não possui a extensão Joliet")]
     NoJoliet,
+
+    #[error("a imagem não possui UDF utilizável{}", .0.as_deref().map(|r| format!(": {r}")).unwrap_or_default())]
+    NoUdf(Option<String>),
+
+    #[error("recurso não suportado: {0}")]
+    Unsupported(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

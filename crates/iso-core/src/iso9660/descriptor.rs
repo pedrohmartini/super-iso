@@ -1,8 +1,9 @@
-use super::{DESCRIPTOR_SECTOR, FIRST_DESCRIPTOR_SECTOR};
+use super::FIRST_DESCRIPTOR_SECTOR;
+use crate::bytes::{le_u16, le_u32, read_sector};
 use crate::datetime::DateTime;
 use crate::error::{Error, Result, corrupt};
 use crate::iso9660::directory::Entry;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek};
 
 const STANDARD_ID: &[u8; 5] = b"CD001";
 const MAX_DESCRIPTORS: u64 = 256;
@@ -53,16 +54,6 @@ pub(crate) struct Descriptors {
     pub root_joliet: Option<Entry>,
 }
 
-pub(crate) fn le_u16(b: &[u8], off: usize) -> u16 {
-    b.get(off..off + 2)
-        .map_or(0, |s| u16::from_le_bytes([s[0], s[1]]))
-}
-
-pub(crate) fn le_u32(b: &[u8], off: usize) -> u32 {
-    b.get(off..off + 4)
-        .map_or(0, |s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
 fn ascii_field(b: &[u8]) -> String {
     let s: String = b
         .iter()
@@ -83,13 +74,6 @@ fn ucs2_field(b: &[u8]) -> String {
         .map(|r| r.unwrap_or('\u{fffd}'))
         .collect();
     s.trim_matches(|c: char| c == ' ' || c == '\0').to_string()
-}
-
-fn read_sector<R: Read + Seek>(r: &mut R, sector: u64) -> std::io::Result<[u8; 2048]> {
-    let mut buf = [0u8; 2048];
-    r.seek(SeekFrom::Start(sector * DESCRIPTOR_SECTOR))?;
-    r.read_exact(&mut buf)?;
-    Ok(buf)
 }
 
 pub(crate) fn read_descriptors<R: Read + Seek>(r: &mut R) -> Result<Descriptors> {

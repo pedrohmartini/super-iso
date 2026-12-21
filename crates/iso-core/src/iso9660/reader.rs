@@ -1,6 +1,7 @@
 use super::descriptor::{VolumeInfo, read_descriptors};
 use super::directory::{Entry, Extent, NameEncoding, parse_directory};
 use crate::error::{Error, Result, corrupt};
+use crate::udf::{Udf, UdfInfo};
 use std::io::{self, Read, Seek, SeekFrom};
 
 /// Tamanho máximo aceito para um diretório (proteção contra imagens corrompidas).
@@ -15,6 +16,8 @@ pub enum Namespace {
     Primary,
     /// Joliet (nomes longos em Unicode).
     Joliet,
+    /// UDF (ISOs do Windows, arquivos acima de 4 GiB).
+    Udf,
 }
 
 /// Imagem ISO aberta para leitura.
@@ -23,14 +26,27 @@ pub struct Iso<R> {
     info: VolumeInfo,
     root_primary: Entry,
     root_joliet: Option<Entry>,
+    udf: Option<Udf>,
+    /// Motivo de o UDF, presente na imagem, não ter podido ser aberto.
+    udf_error: Option<String>,
     namespace: Namespace,
 }
 
 impl<R: Read + Seek> Iso<R> {
-    /// Abre a imagem. Usa Joliet automaticamente quando disponível.
+    /// Abre a imagem. Prefere UDF, depois Joliet, depois ISO9660 puro.
     pub fn open(mut reader: R) -> Result<Self> {
         let d = read_descriptors(&mut reader)?;
-        let namespace = if d.root_joliet.is_some() {
+        let (udf, udf_error) = if d.info.has_udf() {
+            match Udf::open(&mut reader) {
+                Ok(u) => (Some(u), None),
+                Err(e) => (None, Some(e.to_string())),
+            }
+        } else {
+            (None, None)
+        };
+        let namespace = if udf.is_some() {
+            Namespace::Udf
+        } else if d.root_joliet.is_some() {
             Namespace::Joliet
         } else {
             Namespace::Primary
@@ -40,6 +56,8 @@ impl<R: Read + Seek> Iso<R> {
             info: d.info,
             root_primary: d.root_primary,
             root_joliet: d.root_joliet,
+            udf,
+            udf_error,
             namespace,
         })
     }
@@ -56,9 +74,23 @@ impl<R: Read + Seek> Iso<R> {
         self.root_joliet.is_some()
     }
 
+    /// Dados do volume UDF, se a imagem tiver um UDF legível.
+    pub fn udf_info(&self) -> Option<&UdfInfo> {
+        self.udf.as_ref().map(Udf::info)
+    }
+
+    /// Por que o UDF presente na imagem não pôde ser aberto (se for o caso).
+    pub fn udf_error(&self) -> Option<&str> {
+        self.udf_error.as_deref()
+    }
+
     pub fn set_namespace(&mut self, ns: Namespace) -> Result<()> {
-        if ns == Namespace::Joliet && self.root_joliet.is_none() {
-            return Err(Error::NoJoliet);
+        match ns {
+            Namespace::Joliet if self.root_joliet.is_none() => return Err(Error::NoJoliet),
+            Namespace::Udf if self.udf.is_none() => {
+                return Err(Error::NoUdf(self.udf_error.clone()));
+            }
+            _ => {}
         }
         self.namespace = ns;
         Ok(())
@@ -66,15 +98,16 @@ impl<R: Read + Seek> Iso<R> {
 
     /// Diretório raiz da árvore selecionada.
     pub fn root(&self) -> Entry {
-        match (self.namespace, &self.root_joliet) {
-            (Namespace::Joliet, Some(r)) => r.clone(),
+        match (self.namespace, &self.root_joliet, &self.udf) {
+            (Namespace::Joliet, Some(r), _) => r.clone(),
+            (Namespace::Udf, _, Some(u)) => u.root().clone(),
             _ => self.root_primary.clone(),
         }
     }
 
     fn encoding(&self) -> NameEncoding {
         match self.namespace {
-            Namespace::Primary => NameEncoding::Ascii,
+            Namespace::Primary | Namespace::Udf => NameEncoding::Ascii,
             Namespace::Joliet => NameEncoding::Ucs2,
         }
     }
@@ -84,15 +117,15 @@ impl<R: Read + Seek> Iso<R> {
         if !dir.is_dir {
             return Err(Error::NotADirectory(dir.name.clone()));
         }
-        let Some(extent) = dir.extents.first() else {
-            return Ok(Vec::new());
-        };
         if dir.size > MAX_DIR_BYTES {
             return corrupt(format!("diretório grande demais ({} bytes)", dir.size));
         }
-        let mut data = vec![0u8; dir.size as usize];
-        self.read_at(extent.lba, &mut data)?;
-        parse_directory(&data, self.info.block_size, self.encoding())
+        let mut data = Vec::with_capacity(dir.size as usize);
+        self.file_reader(dir).read_to_end(&mut data)?;
+        match (self.namespace, &self.udf) {
+            (Namespace::Udf, Some(udf)) => udf.parse_dir(&mut self.reader, &data),
+            _ => parse_directory(&data, self.info.block_size, self.encoding()),
+        }
     }
 
     /// Resolve um caminho como `/sources/boot.wim`. Tenta o nome exato e,
@@ -136,7 +169,7 @@ impl<R: Read + Seek> Iso<R> {
         dir: &Entry,
         prefix: &str,
         visit: &mut F,
-        stack: &mut Vec<u32>,
+        stack: &mut Vec<u64>,
     ) -> Result<()>
     where
         F: FnMut(&str, &Entry) -> Result<bool>,
@@ -144,11 +177,10 @@ impl<R: Read + Seek> Iso<R> {
         if stack.len() >= MAX_DEPTH {
             return corrupt("hierarquia de diretórios profunda demais");
         }
-        let lba = dir.extents.first().map_or(0, |e| e.lba);
-        if stack.contains(&lba) {
+        if stack.contains(&dir.node) {
             return corrupt("laço na árvore de diretórios");
         }
-        stack.push(lba);
+        stack.push(dir.node);
         for child in self.read_dir(dir)? {
             let path = if prefix.is_empty() {
                 child.name.clone()
@@ -169,20 +201,18 @@ impl<R: Read + Seek> Iso<R> {
         if entry.is_dir {
             return Err(Error::IsADirectory(entry.name.clone()));
         }
-        Ok(FileReader {
+        Ok(self.file_reader(entry))
+    }
+
+    fn file_reader(&mut self, entry: &Entry) -> FileReader<'_, R> {
+        FileReader {
             reader: &mut self.reader,
             block_size: u64::from(self.info.block_size),
             extents: entry.extents.clone(),
+            inline: entry.inline_data.clone(),
             idx: 0,
             offset: 0,
-        })
-    }
-
-    fn read_at(&mut self, lba: u32, buf: &mut [u8]) -> Result<()> {
-        let pos = u64::from(lba) * u64::from(self.info.block_size);
-        self.reader.seek(SeekFrom::Start(pos))?;
-        self.reader.read_exact(buf)?;
-        Ok(())
+        }
     }
 }
 
@@ -191,12 +221,22 @@ pub struct FileReader<'a, R> {
     reader: &'a mut R,
     block_size: u64,
     extents: Vec<Extent>,
+    inline: Option<Vec<u8>>,
     idx: usize,
     offset: u64,
 }
 
 impl<R: Read + Seek> Read for FileReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(data) = &self.inline {
+            let start = usize::try_from(self.offset)
+                .unwrap_or(usize::MAX)
+                .min(data.len());
+            let n = buf.len().min(data.len() - start);
+            buf[..n].copy_from_slice(&data[start..start + n]);
+            self.offset += n as u64;
+            return Ok(n);
+        }
         loop {
             let Some(ext) = self.extents.get(self.idx) else {
                 return Ok(0);
@@ -210,6 +250,11 @@ impl<R: Read + Seek> Read for FileReader<'_, R> {
             let want = remaining.min(buf.len() as u64) as usize;
             if want == 0 {
                 return Ok(0);
+            }
+            if ext.sparse {
+                buf[..want].fill(0);
+                self.offset += want as u64;
+                return Ok(want);
             }
             let pos = u64::from(ext.lba) * self.block_size + self.offset;
             self.reader.seek(SeekFrom::Start(pos))?;

@@ -1,4 +1,4 @@
-use super::descriptor::le_u32;
+use crate::bytes::le_u32;
 use crate::datetime::DateTime;
 use crate::error::{Result, corrupt};
 
@@ -14,6 +14,8 @@ pub struct Extent {
     pub lba: u32,
     /// Tamanho em bytes.
     pub len: u32,
+    /// Trecho sem dados gravados (UDF): lê-se como zeros e `lba` é ignorado.
+    pub sparse: bool,
 }
 
 /// Arquivo ou diretório da imagem.
@@ -25,7 +27,13 @@ pub struct Entry {
     /// Tamanho total em bytes (soma dos extents).
     pub size: u64,
     pub extents: Vec<Extent>,
+    /// Conteúdo embutido no próprio descritor (UDF); quando presente, `extents` fica vazio.
+    pub inline_data: Option<Vec<u8>>,
     pub modified: Option<DateTime>,
+    /// Link simbólico (UDF); o conteúdo não é um arquivo comum.
+    pub is_symlink: bool,
+    /// Identificador do nó dentro da imagem (usado para detectar laços).
+    pub node: u64,
 }
 
 /// Como decodificar nomes: ASCII (ISO9660) ou UCS-2 big-endian (Joliet).
@@ -81,8 +89,15 @@ fn parse_record(rec: &[u8], block_size: u32) -> Result<Option<ParsedRecord>> {
             is_dir: flags & FLAG_DIRECTORY != 0,
             hidden: flags & FLAG_HIDDEN != 0,
             size: u64::from(size),
-            extents: vec![Extent { lba, len: size }],
+            extents: vec![Extent {
+                lba,
+                len: size,
+                sparse: false,
+            }],
+            inline_data: None,
             modified: DateTime::from_record(&rec[18..25]),
+            is_symlink: false,
+            node: u64::from(lba),
         },
         flags,
         raw_name: rec[33..33 + name_len].to_vec(),

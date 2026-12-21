@@ -61,6 +61,36 @@ impl DateTime {
         dt.is_plausible().then_some(dt)
     }
 
+    /// Timestamp UDF (12 bytes): tipo+fuso (u16), ano (i16), mês, dia, h, m, s, centésimos...
+    pub(crate) fn from_udf(b: &[u8]) -> Option<Self> {
+        let b = b.get(..12)?;
+        let type_tz = u16::from_le_bytes([b[0], b[1]]);
+        if type_tz >> 12 > 1 {
+            return None; // tipo 0 = UTC, 1 = local; o resto é reservado
+        }
+        let mut tz = (type_tz & 0x0fff) as i16;
+        if tz & 0x0800 != 0 {
+            tz -= 0x1000; // extensão de sinal de 12 bits
+        }
+        if tz == -2047 {
+            tz = 0; // "fuso não especificado"
+        }
+        let year = i16::from_le_bytes([b[2], b[3]]);
+        if year <= 0 {
+            return None;
+        }
+        let dt = DateTime {
+            year: year as u16,
+            month: b[4],
+            day: b[5],
+            hour: b[6],
+            minute: b[7],
+            second: b[8],
+            tz_offset_minutes: tz,
+        };
+        dt.is_plausible().then_some(dt)
+    }
+
     fn is_plausible(&self) -> bool {
         (1..=12).contains(&self.month)
             && (1..=31).contains(&self.day)
