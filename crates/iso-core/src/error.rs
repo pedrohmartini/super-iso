@@ -31,6 +31,18 @@ pub enum Error {
 
     #[error("recurso não suportado: {0}")]
     Unsupported(String),
+
+    #[error("nome ou caminho inválido: {0}")]
+    InvalidName(String),
+
+    #[error("a origem mudou durante a gravação: {0}")]
+    SourceChanged(String),
+
+    #[error("operação cancelada")]
+    Cancelled,
+
+    #[error("a imagem gerada não confere com o planejado: {0}")]
+    VerifyFailed(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

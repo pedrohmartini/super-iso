@@ -29,6 +29,17 @@ pub enum Platform {
 }
 
 impl Platform {
+    /// Identificador gravado no catálogo.
+    pub fn id(self) -> u8 {
+        match self {
+            Platform::X86 => 0x00,
+            Platform::PowerPc => 0x01,
+            Platform::Mac => 0x02,
+            Platform::Efi => 0xef,
+            Platform::Other(id) => id,
+        }
+    }
+
     fn from_id(id: u8) -> Self {
         match id {
             0x00 => Platform::X86,

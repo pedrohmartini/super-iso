@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `iso-core`: leitura de imagens ISO9660 (+ Joliet) e UDF, com detecção de El Torito.
+//! `iso-core`: leitura de imagens ISO9660 (+ Joliet) e UDF, e criação de ISO9660/Joliet/El Torito.
 //!
 //! O parser trata a imagem como entrada **não confiável**: nenhum caminho de
 //! leitura deve entrar em pânico, qualquer inconsistência vira [`Error::Corrupt`].
@@ -10,6 +10,7 @@ mod datetime;
 mod error;
 mod iso9660;
 mod udf;
+mod write;
 
 pub use boot::{
     BootEntry, BootInfo, BootMedia, ElTorito, Gpt, GptPartition, Hybrid, Mbr, MbrPartition,
@@ -19,3 +20,4 @@ pub use datetime::DateTime;
 pub use error::{Error, Result};
 pub use iso9660::{Entry, Extent, FileReader, Iso, Namespace, VolumeInfo};
 pub use udf::UdfInfo;
+pub use write::{BootImage, BuildOptions, IsoBuilder, IsoLevel, Source};

@@ -1,0 +1,445 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Planejamento do layout: decide onde cada estrutura e cada arquivo vai ficar.
+
+use super::names;
+use super::tree::{DirNode, Node, Source};
+use super::{BootImage, BuildOptions, IsoLevel};
+use crate::datetime::DateTime;
+use crate::error::{Error, Result};
+use std::collections::HashMap;
+
+pub(crate) const SECTOR: u64 = 2048;
+/// Maior extent de um registro de diretório (múltiplo de 2048 abaixo de 4 GiB).
+pub(crate) const MAX_EXTENT: u64 = 0xFFFF_F800;
+const SYSTEM_AREA_SECTORS: u32 = 16;
+const MAX_DIRS: usize = 65_535;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Child {
+    Dir(usize),
+    File(usize),
+}
+
+pub(crate) struct FlatDir {
+    pub parent: usize,
+    pub mtime: DateTime,
+    pub children: Vec<(String, Child)>,
+}
+
+pub(crate) struct FlatFile {
+    pub path: String,
+    pub source: Source,
+    pub size: u64,
+    pub mtime: DateTime,
+    pub lba: u32,
+    pub boot_info_table: bool,
+}
+
+impl FlatFile {
+    pub fn sectors(&self) -> u32 {
+        sectors_for(self.size)
+    }
+
+    /// Quantos registros de diretório (extents) o arquivo ocupa.
+    pub fn extent_count(&self) -> u64 {
+        if self.size == 0 {
+            1
+        } else {
+            self.size.div_ceil(MAX_EXTENT)
+        }
+    }
+}
+
+pub(crate) fn sectors_for(bytes: u64) -> u32 {
+    u32::try_from(bytes.div_ceil(SECTOR)).unwrap_or(u32::MAX)
+}
+
+pub(crate) struct NsEntry {
+    pub ident: Vec<u8>,
+    /// Nome como o leitor o mostrará (sem `;1` nem `.` final).
+    pub display: String,
+    pub child: Child,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NsKind {
+    Primary,
+    Joliet,
+}
+
+/// Uma árvore de nomes (ISO9660 ou Joliet) sobre a mesma estrutura de diretórios.
+pub(crate) struct NsPlan {
+    pub kind: NsKind,
+    pub dir_ident: Vec<Vec<u8>>,
+    pub entries: Vec<Vec<NsEntry>>,
+    pub dir_lba: Vec<u32>,
+    pub dir_size: Vec<u32>,
+    /// Diretórios na ordem da tabela de caminhos.
+    pub path_order: Vec<usize>,
+    /// Número (1-based) de cada diretório na tabela de caminhos.
+    pub path_num: Vec<u16>,
+    pub pt_size: u32,
+    pub pt_l_lba: u32,
+    pub pt_m_lba: u32,
+}
+
+pub(crate) struct BootEntryPlan {
+    pub platform_id: u8,
+    pub file: usize,
+    pub sector_count: u16,
+}
+
+pub(crate) struct Plan {
+    pub options: BuildOptions,
+    pub timestamp: DateTime,
+    pub dirs: Vec<FlatDir>,
+    pub files: Vec<FlatFile>,
+    pub primary: NsPlan,
+    pub joliet: Option<NsPlan>,
+    pub boot: Vec<BootEntryPlan>,
+    pub pvd_lba: u32,
+    pub boot_record_lba: Option<u32>,
+    pub svd_lba: Option<u32>,
+    pub terminator_lba: u32,
+    pub catalog_lba: Option<u32>,
+    pub total_sectors: u32,
+}
+
+impl Plan {
+    pub fn total_bytes(&self) -> u64 {
+        u64::from(self.total_sectors) * SECTOR
+    }
+
+    pub fn namespaces(&self) -> impl Iterator<Item = &NsPlan> {
+        std::iter::once(&self.primary).chain(self.joliet.as_ref())
+    }
+}
+
+struct Flattener<'a> {
+    dirs: Vec<FlatDir>,
+    files: Vec<FlatFile>,
+    now: DateTime,
+    fixed: Option<&'a DateTime>,
+}
+
+impl Flattener<'_> {
+    fn time(&self, t: Option<DateTime>) -> DateTime {
+        self.fixed.copied().or(t).unwrap_or(self.now)
+    }
+
+    fn walk(&mut self, node: &DirNode, me: usize, prefix: &str) {
+        let mut kids = Vec::with_capacity(node.children.len());
+        for (name, child) in &node.children {
+            let path = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            match child {
+                Node::Dir(d) => {
+                    let idx = self.dirs.len();
+                    let mtime = self.time(d.mtime);
+                    self.dirs.push(FlatDir {
+                        parent: me,
+                        mtime,
+                        children: Vec::new(),
+                    });
+                    self.walk(d, idx, &path);
+                    kids.push((name.clone(), Child::Dir(idx)));
+                }
+                Node::File(f) => {
+                    let idx = self.files.len();
+                    let mtime = self.time(f.mtime);
+                    self.files.push(FlatFile {
+                        path,
+                        source: f.source.clone(),
+                        size: f.size,
+                        mtime,
+                        lba: 0,
+                        boot_info_table: false,
+                    });
+                    kids.push((name.clone(), Child::File(idx)));
+                }
+            }
+        }
+        self.dirs[me].children = kids;
+    }
+}
+
+fn utf16be(s: &str) -> Vec<u8> {
+    s.encode_utf16().flat_map(u16::to_be_bytes).collect()
+}
+
+/// Tamanho de um registro de diretório com identificador de `ident_len` bytes.
+pub(crate) fn record_len(ident_len: usize) -> usize {
+    (33 + ident_len + 1) & !1
+}
+
+/// Posição inicial de um registro de `len` bytes: registros não cruzam setores.
+pub(crate) fn place(pos: usize, len: usize) -> usize {
+    let s = SECTOR as usize;
+    if pos % s + len > s {
+        (pos / s + 1) * s
+    } else {
+        pos
+    }
+}
+
+fn build_ns(dirs: &[FlatDir], files: &[FlatFile], kind: NsKind, level: IsoLevel) -> Result<NsPlan> {
+    let n = dirs.len();
+    let mut entries: Vec<Vec<NsEntry>> = Vec::with_capacity(n);
+    entries.resize_with(n, Vec::new);
+    let mut dir_ident = vec![vec![0u8]; n];
+
+    for (i, d) in dirs.iter().enumerate() {
+        let kids: Vec<(&str, bool)> = d
+            .children
+            .iter()
+            .map(|(name, c)| (name.as_str(), matches!(c, Child::Dir(_))))
+            .collect();
+        let names = match kind {
+            NsKind::Primary => names::iso9660_names(&kids, level),
+            NsKind::Joliet => names::joliet_names(&kids),
+        };
+        let mut list: Vec<(Vec<u8>, NsEntry)> = Vec::with_capacity(kids.len());
+        for ((_, child), nm) in d.children.iter().zip(names) {
+            let is_dir = matches!(child, Child::Dir(_));
+            let (key, ident, display) = match kind {
+                NsKind::Primary => {
+                    let ident = if is_dir {
+                        nm.clone().into_bytes()
+                    } else {
+                        format!("{nm};1").into_bytes()
+                    };
+                    let display = if nm.len() > 1 {
+                        nm.strip_suffix('.').unwrap_or(&nm).to_string()
+                    } else {
+                        nm.clone()
+                    };
+                    (nm.clone().into_bytes(), ident, display)
+                }
+                NsKind::Joliet => {
+                    let ident = utf16be(&nm);
+                    (ident.clone(), ident, nm)
+                }
+            };
+            list.push((
+                key,
+                NsEntry {
+                    ident,
+                    display,
+                    child: *child,
+                },
+            ));
+        }
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, e) in &list {
+            if let Child::Dir(c) = e.child {
+                dir_ident[c].clone_from(&e.ident);
+            }
+        }
+        entries[i] = list.into_iter().map(|(_, e)| e).collect();
+    }
+
+    // Tamanho de cada diretório, simulando a disposição dos registros.
+    let mut dir_size = Vec::with_capacity(n);
+    for list in &entries {
+        let mut pos = 2 * record_len(1);
+        for e in list {
+            let (len, count) = match e.child {
+                Child::Dir(_) => (record_len(e.ident.len()), 1),
+                Child::File(f) => {
+                    let file = &files[f];
+                    if file.size > u64::from(u32::MAX) && level != IsoLevel::L3 {
+                        return Err(Error::Unsupported(format!(
+                            "{}: arquivos acima de 4 GiB exigem o nível ISO 3",
+                            file.path
+                        )));
+                    }
+                    (record_len(e.ident.len()), file.extent_count())
+                }
+            };
+            for _ in 0..count {
+                pos = place(pos, len) + len;
+            }
+        }
+        let size = pos.div_ceil(SECTOR as usize).max(1) * SECTOR as usize;
+        dir_size.push(
+            u32::try_from(size)
+                .map_err(|_| Error::Unsupported("diretório grande demais".into()))?,
+        );
+    }
+
+    // Ordem da tabela de caminhos: por nível, depois pela ordem do pai.
+    let mut path_order = vec![0usize];
+    let mut i = 0;
+    while i < path_order.len() {
+        let dir = path_order[i];
+        for e in &entries[dir] {
+            if let Child::Dir(c) = e.child {
+                path_order.push(c);
+            }
+        }
+        i += 1;
+    }
+    if path_order.len() > MAX_DIRS {
+        return Err(Error::Unsupported(format!("mais de {MAX_DIRS} diretórios")));
+    }
+    let mut path_num = vec![0u16; n];
+    for (pos, &d) in path_order.iter().enumerate() {
+        path_num[d] = (pos + 1) as u16;
+    }
+    let pt_size: usize = path_order
+        .iter()
+        .map(|&d| {
+            let l = dir_ident[d].len();
+            8 + l + (l & 1)
+        })
+        .sum();
+
+    Ok(NsPlan {
+        kind,
+        dir_ident,
+        entries,
+        dir_lba: vec![0; n],
+        dir_size,
+        path_order,
+        path_num,
+        pt_size: pt_size as u32,
+        pt_l_lba: 0,
+        pt_m_lba: 0,
+    })
+}
+
+impl Plan {
+    pub(crate) fn new(
+        options: &BuildOptions,
+        root: &DirNode,
+        boot_images: &[BootImage],
+    ) -> Result<Plan> {
+        let now = DateTime::now();
+        let mut fl = Flattener {
+            dirs: Vec::new(),
+            files: Vec::new(),
+            now,
+            fixed: options.timestamp.as_ref(),
+        };
+        let root_time = fl.time(root.mtime);
+        fl.dirs.push(FlatDir {
+            parent: 0,
+            mtime: root_time,
+            children: Vec::new(),
+        });
+        fl.walk(root, 0, "");
+        let (dirs, mut files) = (fl.dirs, fl.files);
+
+        // Imagens de boot: resolve o caminho na árvore.
+        let by_path: HashMap<&str, usize> = files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.path.as_str(), i))
+            .collect();
+        let mut boot = Vec::new();
+        for b in boot_images {
+            let wanted = b.path.trim_matches('/');
+            let Some(&idx) = by_path.get(wanted) else {
+                return Err(Error::InvalidName(format!(
+                    "imagem de boot não encontrada na árvore: {:?}",
+                    b.path
+                )));
+            };
+            let size = files[idx].size;
+            let sector_count = b.load_size.unwrap_or_else(|| {
+                if b.platform == crate::boot::Platform::X86 {
+                    4
+                } else {
+                    u16::try_from(size.div_ceil(512)).unwrap_or(u16::MAX)
+                }
+            });
+            boot.push((b.platform.id(), idx, sector_count, b.boot_info_table));
+        }
+        for &(_, idx, _, table) in &boot {
+            if table {
+                if files[idx].size < 64 {
+                    return Err(Error::InvalidName(format!(
+                        "{}: boot info table exige ao menos 64 bytes",
+                        files[idx].path
+                    )));
+                }
+                files[idx].boot_info_table = true;
+            }
+        }
+        let boot: Vec<BootEntryPlan> = boot
+            .into_iter()
+            .map(|(platform_id, file, sector_count, _)| BootEntryPlan {
+                platform_id,
+                file,
+                sector_count,
+            })
+            .collect();
+
+        let mut primary = build_ns(&dirs, &files, NsKind::Primary, options.level)?;
+        let mut joliet = options
+            .joliet
+            .then(|| build_ns(&dirs, &files, NsKind::Joliet, options.level))
+            .transpose()?;
+
+        // Alocação de setores, na mesma ordem em que serão gravados.
+        let mut cursor = SYSTEM_AREA_SECTORS;
+        let pvd_lba = cursor;
+        cursor += 1;
+        let boot_record_lba = (!boot.is_empty()).then(|| {
+            cursor += 1;
+            cursor - 1
+        });
+        let svd_lba = joliet.is_some().then(|| {
+            cursor += 1;
+            cursor - 1
+        });
+        let terminator_lba = cursor;
+        cursor += 1;
+
+        for ns in std::iter::once(&mut primary).chain(joliet.as_mut()) {
+            let pt_sectors = sectors_for(u64::from(ns.pt_size));
+            ns.pt_l_lba = cursor;
+            ns.pt_m_lba = cursor + pt_sectors;
+            cursor = cursor.checked_add(2 * pt_sectors).ok_or_else(too_large)?;
+        }
+        for ns in std::iter::once(&mut primary).chain(joliet.as_mut()) {
+            for d in 0..dirs.len() {
+                ns.dir_lba[d] = cursor;
+                cursor = cursor
+                    .checked_add(ns.dir_size[d] / SECTOR as u32)
+                    .ok_or_else(too_large)?;
+            }
+        }
+        let catalog_lba = (!boot.is_empty()).then(|| {
+            cursor += 1;
+            cursor - 1
+        });
+        for f in &mut files {
+            f.lba = cursor;
+            cursor = cursor.checked_add(f.sectors()).ok_or_else(too_large)?;
+        }
+
+        Ok(Plan {
+            options: options.clone(),
+            timestamp: options.timestamp.unwrap_or(now),
+            dirs,
+            files,
+            primary,
+            joliet,
+            boot,
+            pvd_lba,
+            boot_record_lba,
+            svd_lba,
+            terminator_lba,
+            catalog_lba,
+            total_sectors: cursor,
+        })
+    }
+}
+
+fn too_large() -> Error {
+    Error::Unsupported("a imagem excede o limite de 8 TiB do ISO9660".into())
+}
