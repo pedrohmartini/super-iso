@@ -63,6 +63,9 @@ enum Command {
         /// Grava Rock Ridge: nomes longos, permissões, dono e links simbólicos (ISOs de Linux)
         #[arg(long)]
         rock_ridge: bool,
+        /// Grava também UDF 1.02 (como as ISOs do Windows; necessário para arquivos > 4 GiB no Windows)
+        #[arg(long)]
+        udf: bool,
         /// Nível de nomes ISO9660 (o 3 permite arquivos acima de 4 GiB)
         #[arg(long, value_enum, default_value = "3")]
         level: Level,
@@ -205,6 +208,7 @@ fn run() -> Result<()> {
             volume_id,
             no_joliet,
             rock_ridge,
+            udf,
             level,
             boot_bios,
             boot_efi,
@@ -220,6 +224,7 @@ fn run() -> Result<()> {
             volume_id,
             no_joliet,
             rock_ridge,
+            udf,
             level,
             boot_bios,
             boot_efi,
@@ -375,6 +380,7 @@ struct BuildArgs {
     volume_id: String,
     no_joliet: bool,
     rock_ridge: bool,
+    udf: bool,
     level: Level,
     boot_bios: Option<String>,
     boot_efi: Option<String>,
@@ -424,6 +430,7 @@ fn build(a: &BuildArgs) -> Result<()> {
         volume_id: a.volume_id.clone(),
         joliet: !a.no_joliet,
         rock_ridge: a.rock_ridge,
+        udf: a.udf,
         level: match a.level {
             Level::L1 => IsoLevel::L1,
             Level::L2 => IsoLevel::L2,

@@ -21,12 +21,12 @@ ISO original no lugar**: as edições acontecem numa árvore virtual e o resulta
 | **Criar ISO** (`build`): ISO9660 + Joliet + El Torito BIOS/UEFI, arquivos > 4 GiB | ✅ |
 | Gravação atômica com verificação (arquivo temporário → conferência → `rename`) | ✅ |
 | **Rock Ridge** (leitura e gravação: nomes longos, permissões, dono, links simbólicos) | ✅ |
-| Gravar UDF ("UDF bridge" das ISOs do Windows) | ⬜ |
+| **Gravar UDF** 1.02 ("UDF bridge" das ISOs do Windows, arquivos > 4 GiB): `build --udf` | ✅ |
 | Gerar MBR/GPT híbrido (hoje só aceita `--system-area` pronto) | ⬜ |
 | **Editar ISO existente** (`edit`: adicionar, remover, mover) em ISO9660/Joliet | ✅ |
 | Preservar boot BIOS/UEFI e MBR/GPT híbrido ao editar | ✅ |
 | Editar ISOs com Rock Ridge (Debian, Ubuntu, pfSense) sem perder nomes e permissões | ✅ |
-| Editar ISOs com UDF (Windows) | ⬜ (recusa) |
+| **Editar ISOs do Windows** (UDF): adicionar, remover, trocar arquivos mantendo o boot | ✅ |
 | Interface gráfica (GTK4 no Linux, Slint no Windows) | ⬜ |
 
 ## Uso

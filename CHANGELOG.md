@@ -8,7 +8,9 @@ nova, **PATCH** para correção. A versão fica no `Cargo.toml`; cada release ga
 
 - Comando `edit`: adiciona, remove, move e substitui arquivos de uma ISO existente
   (ISO9660/Joliet/Rock Ridge), mantendo o boot BIOS/UEFI e o MBR/GPT híbrido. Recusa ISOs
-  com UDF.
+  com UDF 2.50+ (partição de metadados/VAT).
+- Escrita de UDF 1.02 ("UDF bridge"): `build --udf` e `edit` de ISOs do Windows, com arquivos
+  acima de 4 GiB em várias extensões.
 - Rock Ridge: leitura (nomes longos, permissões, dono, links simbólicos, diretórios
   movidos) e gravação, inclusive com `superiso build --rock-ridge` a partir de uma pasta.
 - `ls -l` mostra permissões e destino dos links; `--names rockridge`.
