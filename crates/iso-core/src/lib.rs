@@ -7,6 +7,7 @@
 mod boot;
 mod bytes;
 mod datetime;
+mod edit;
 mod error;
 mod iso9660;
 mod udf;
@@ -17,6 +18,7 @@ pub use boot::{
     Platform, mbr_type_name,
 };
 pub use datetime::DateTime;
+pub use edit::{EditOptions, IsoEditor};
 pub use error::{Error, Result};
 pub use iso9660::{Entry, Extent, FileReader, Iso, Namespace, VolumeInfo};
 pub use udf::UdfInfo;

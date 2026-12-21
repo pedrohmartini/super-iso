@@ -77,6 +77,32 @@ impl<R: Read + Seek> Iso<R> {
         self.root_joliet.is_some()
     }
 
+    /// A árvore ISO9660 usa Rock Ridge (nomes longos, permissões e links no estilo Unix)?
+    /// Detecta a entrada `SP` no registro `.` do diretório raiz.
+    pub fn has_rock_ridge(&mut self) -> bool {
+        let Some(ext) = self.root_primary.extents.first().copied() else {
+            return false;
+        };
+        let bs = u64::from(self.info.block_size);
+        let mut buf = vec![0u8; 256];
+        let ok = self
+            .reader
+            .seek(SeekFrom::Start(u64::from(ext.lba) * bs))
+            .and_then(|_| self.reader.read_exact(&mut buf))
+            .is_ok();
+        if !ok {
+            return false;
+        }
+        let len = usize::from(buf[0]).min(buf.len());
+        let name_len = usize::from(buf[32]);
+        // A área de uso do sistema vem depois do nome, alinhada em número par.
+        let mut at = 33 + name_len;
+        if at % 2 == 1 {
+            at += 1;
+        }
+        len >= at + 7 && &buf[at..at + 2] == b"SP" && buf[at + 4] == 0xbe && buf[at + 5] == 0xef
+    }
+
     /// Dados do volume UDF, se a imagem tiver um UDF legível.
     pub fn udf_info(&self) -> Option<&UdfInfo> {
         self.udf.as_ref().map(Udf::info)
