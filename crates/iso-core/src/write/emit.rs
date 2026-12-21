@@ -3,6 +3,7 @@
 
 use super::layout::{Child, MAX_EXTENT, NsKind, NsPlan, Plan, SECTOR, place, record_len};
 use super::tree::{HOLE, Source};
+use super::udf;
 use crate::error::{Error, Result};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -102,7 +103,7 @@ fn put_ucs2(b: &mut [u8], off: usize, len: usize, s: &str) {
 fn volume_ident(s: &str) -> String {
     s.chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() {
+            if c.is_ascii_alphanumeric() || c == '-' {
                 c.to_ascii_uppercase()
             } else {
                 '_'
@@ -508,6 +509,9 @@ pub(crate) fn write_image<W: Write>(
     }
     out.expect_sector(plan.terminator_lba, "terminador")?;
     out.put(&terminator())?;
+    if let Some(u) = &plan.udf {
+        write_udf_fixed(&mut out, plan, u)?;
+    }
 
     for ns in plan.namespaces() {
         for (lba, big) in [(ns.pt_l_lba, false), (ns.pt_m_lba, true)] {
@@ -529,6 +533,9 @@ pub(crate) fn write_image<W: Write>(
         out.expect_sector(lba, "catálogo de boot")?;
         out.put(&boot_catalog(plan))?;
     }
+    if let Some(u) = &plan.udf {
+        write_udf_tree(&mut out, plan, u)?;
+    }
     out.tick()?;
 
     let mut buf = vec![0u8; COPY_BUF];
@@ -538,7 +545,117 @@ pub(crate) fn write_image<W: Write>(
     out.expect_sector(plan.data_end, "fim dos dados")?;
     out.put(&plan.options.trailing)?;
     out.pad_to_sector()?;
+    if let Some(at) = plan.udf.as_ref().and_then(|u| u.avdp2) {
+        out.expect_sector(at, "âncora UDF final")?;
+        out.put(&udf::anchor(at))?;
+    }
     out.expect_sector(plan.total_sectors, "fim da imagem")?;
     out.inner.flush()?;
     out.tick()
+}
+
+fn volume_params<'a>(plan: &'a Plan, u: &udf::UdfPlan) -> udf::VolumeParams<'a> {
+    udf::VolumeParams {
+        label: &plan.options.volume_id,
+        time: plan.timestamp,
+        part_len: u.part_len,
+        fsd_lbn: u.fsd_lba - udf::PART_START,
+        files: u.files,
+        dirs: u.dir_count,
+        next_unique: 16 + u.dir_count + u.files,
+        total_sectors: plan.total_sectors,
+    }
+}
+
+/// Marcadores, sequência de descritores, integridade e âncora (setores 19..257).
+fn write_udf_fixed<W: Write>(out: &mut Out<'_, W>, plan: &Plan, u: &udf::UdfPlan) -> Result<()> {
+    let p = volume_params(plan, u);
+    out.expect_sector(u.vrs_lba, "marcadores UDF")?;
+    out.put(&udf::vrs())?;
+    out.zeros((u64::from(udf::VDS_MAIN) * SECTOR) - out.pos)?;
+    out.put(&udf::volume_descriptors(&p))?;
+    out.expect_sector(udf::LVID_LBA, "integridade UDF")?;
+    out.put(&udf::integrity(&p))?;
+    out.zeros((u64::from(udf::AVDP_LBA) * SECTOR) - out.pos)?;
+    out.put(&udf::anchor(udf::AVDP_LBA))?;
+    out.expect_sector(udf::PART_START, "início da partição UDF")
+}
+
+/// File Set, diretórios e File Entries dos arquivos.
+fn write_udf_tree<W: Write>(out: &mut Out<'_, W>, plan: &Plan, u: &udf::UdfPlan) -> Result<()> {
+    let p = volume_params(plan, u);
+    let part = udf::PART_START;
+    let ndirs = u.dir_count;
+    let unique_dir = |c: usize| if c == 0 { 0 } else { 16 + c as u32 };
+    let unique_file = |f: usize| 16 + ndirs + f as u32;
+    let root_fe = u.dirs[0].fe_lba - part;
+
+    out.expect_sector(u.fsd_lba, "File Set UDF")?;
+    out.put(&udf::file_set(&p, root_fe))?;
+
+    let subdirs = |d: &udf::UdfDir| {
+        d.kids
+            .iter()
+            .filter(|(_, c)| matches!(c, Child::Dir(_)))
+            .count() as u16
+    };
+    for (i, d) in u.dirs.iter().enumerate() {
+        let parent = plan.dirs[i].parent;
+        let parent_fe = u.dirs[parent].fe_lba - part;
+        out.expect_sector(d.fe_lba, "diretório UDF")?;
+        let attrs = &plan.dirs[i].attrs;
+        let extents = [(d.data_len, d.data_lba - part)];
+        out.put(&udf::file_entry(&udf::FileEntry {
+            lbn: d.fe_lba - part,
+            parent_lbn: parent_fe,
+            is_dir: true,
+            unique: unique_dir(i),
+            links: 1 + subdirs(d),
+            size: u64::from(d.data_len),
+            mtime: plan.dirs[i].mtime,
+            atime: attrs.atime.unwrap_or(plan.dirs[i].mtime),
+            perms: udf::permissions(attrs.mode),
+            extents: &extents,
+        })?)?;
+        let data = udf::dir_data(d, d.data_lba - part, parent_fe, |c| match c {
+            Child::Dir(c) => (u.dirs[c].fe_lba - part, unique_dir(c)),
+            Child::File(f) => (u.file_fe[f] - part, unique_file(f)),
+        });
+        out.put(&data)?;
+        out.pad_to_sector()?;
+    }
+    let mut file_parent = vec![0usize; plan.files.len()];
+    for (d, dir) in plan.dirs.iter().enumerate() {
+        for (_, c) in &dir.children {
+            if let Child::File(f) = c {
+                file_parent[*f] = d;
+            }
+        }
+    }
+    for (i, &fe) in u.file_fe.iter().enumerate() {
+        if fe == 0 {
+            continue;
+        }
+        let f = &plan.files[i];
+        let parent = file_parent[i];
+        let extents = if f.size == 0 {
+            Vec::new()
+        } else {
+            udf::file_extents(f.size, f.lba - part)
+        };
+        out.expect_sector(fe, "arquivo UDF")?;
+        out.put(&udf::file_entry(&udf::FileEntry {
+            lbn: fe - part,
+            parent_lbn: u.dirs[parent].fe_lba - part,
+            is_dir: false,
+            unique: unique_file(i),
+            links: 1,
+            size: f.size,
+            mtime: f.mtime,
+            atime: f.attrs.atime.unwrap_or(f.mtime),
+            perms: udf::permissions(f.attrs.mode),
+            extents: &extents,
+        })?)?;
+    }
+    Ok(())
 }

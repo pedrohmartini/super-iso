@@ -550,3 +550,188 @@ fn reads_rock_ridge_made_by_genisoimage() {
         assert_eq!(l.posix.unwrap().symlink.as_deref(), Some("sub/exec"));
     }
 }
+
+// ---------- UDF ----------
+
+fn crc16(data: &[u8]) -> u16 {
+    let mut crc = 0u16;
+    for &b in data {
+        crc ^= u16::from(b) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+/// Percorre todos os setores e confere cada Descriptor Tag UDF: soma de verificação,
+/// CRC e endereço. Devolve quantos descritores conferiram.
+fn check_udf_tags(img: &[u8], part_start: usize) -> usize {
+    let mut found = 0;
+    for (sector, chunk) in img.chunks_exact(2048).enumerate() {
+        let id = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let version = u16::from_le_bytes([chunk[2], chunk[3]]);
+        if !matches!(id, 1..=9 | 256..=261) || version != 2 {
+            continue;
+        }
+        let sum = chunk[..16]
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 4)
+            .fold(0u8, |a, (_, &x)| a.wrapping_add(x));
+        if sum != chunk[4] {
+            continue; // não é um descritor (dado de arquivo parecido)
+        }
+        let crc_len = usize::from(u16::from_le_bytes([chunk[10], chunk[11]]));
+        let crc = u16::from_le_bytes([chunk[8], chunk[9]]);
+        assert_eq!(
+            crc16(&chunk[16..16 + crc_len]),
+            crc,
+            "CRC do tag {id} no setor {sector}"
+        );
+        let loc = u32::from_le_bytes(chunk[12..16].try_into().unwrap()) as usize;
+        // Descritores da partição usam endereço relativo a ela; os demais, o setor absoluto.
+        let want = if matches!(id, 256 | 257 | 258 | 261) {
+            sector - part_start
+        } else {
+            sector
+        };
+        // Terminadores aparecem nos dois mundos.
+        if id == 8 && loc != sector && loc != sector.wrapping_sub(part_start) {
+            panic!("terminador no setor {sector} com endereço {loc}");
+        }
+        if id != 8 {
+            assert_eq!(loc, want, "endereço do tag {id} no setor {sector}");
+        }
+        found += 1;
+    }
+    found
+}
+
+#[test]
+fn udf_bridge_roundtrip_and_descriptor_checks() {
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    files.insert("leia-me.txt".into(), b"ola\n".to_vec());
+    files.insert("vazio".into(), Vec::new());
+    files.insert(
+        "日本語/ファイル.txt".into(),
+        "konnichiwa".as_bytes().to_vec(),
+    );
+    files.insert("acentuação/ção ü.txt".into(), b"acentos".to_vec());
+    files.insert(format!("{}.dat", "n".repeat(150)), payload(100, 4));
+    files.insert("sources/install.wim".into(), payload(3_000_000, 7));
+    // Muitos arquivos num só diretório: os FIDs atravessam vários setores.
+    for i in 0..400 {
+        files.insert(
+            format!("muitos/arquivo_numero_{i:05}_com_nome_um_pouco_longo.txt"),
+            payload(i % 13, i as u8),
+        );
+    }
+    let b = build(
+        &files,
+        BuildOptions {
+            udf: true,
+            volume_id: "UDF_TESTE".into(),
+            ..opts()
+        },
+    );
+    let mut img = Vec::new();
+    b.write(&mut img, &mut |_, _| true).unwrap();
+
+    // Todos os descritores UDF têm tag válido.
+    let n = check_udf_tags(&img, 257);
+    assert!(n > 420, "poucos descritores conferidos: {n}");
+
+    let mut iso = Iso::open(Cursor::new(img.clone())).unwrap();
+    assert_eq!(iso.namespace(), Namespace::Udf);
+    let udf = iso.udf_info().unwrap();
+    assert_eq!(udf.volume_id, "UDF_TESTE");
+    assert_eq!(udf.revision_string().as_deref(), Some("1.02"));
+    for ns in [Namespace::Udf, Namespace::Joliet] {
+        iso.set_namespace(ns).unwrap();
+        for (path, data) in &files {
+            // O Joliet limita nomes a 64 caracteres; só o UDF guarda o nome inteiro.
+            if ns == Namespace::Joliet && path.len() > 100 {
+                continue;
+            }
+            let e = iso
+                .lookup(path)
+                .unwrap_or_else(|e| panic!("{ns:?} {path}: {e}"));
+            let mut got = Vec::new();
+            iso.open_file(&e).unwrap().read_to_end(&mut got).unwrap();
+            assert_eq!(&got, data, "{ns:?} {path}");
+        }
+    }
+}
+
+#[test]
+fn udf_is_optional_and_off_by_default() {
+    let mut files = BTreeMap::new();
+    files.insert("a.txt".to_string(), b"a".to_vec());
+    let b = build(&files, opts());
+    let mut img = Vec::new();
+    b.write(&mut img, &mut |_, _| true).unwrap();
+    let iso = Iso::open(Cursor::new(img)).unwrap();
+    assert!(iso.udf_info().is_none());
+    assert!(!iso.info().has_udf());
+}
+
+#[test]
+fn udf_file_over_4gib_uses_several_extents() {
+    // Arquivo de 4,5 GiB com dados "virtuais": só confere o layout e o que dá para ler sem gravar tudo.
+    let mut b = IsoBuilder::new(BuildOptions {
+        udf: true,
+        ..opts()
+    });
+    b.add_file(
+        "grande.bin",
+        Source::Zeros(4 * 1024 * 1024 * 1024 + 123_456),
+    )
+    .unwrap();
+    b.add_file("pequeno.txt", Source::memory(b"ok".to_vec()))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("g.iso");
+    // Grava só os metadados lendo o início da imagem: o escritor é sequencial, então
+    // cancelamos depois de passar da área de metadados.
+    let mut tail = Vec::new();
+    let res = b.write(
+        BoundedSink {
+            data: &mut tail,
+            limit: 6 * 1024 * 1024,
+        },
+        &mut |_, _| true,
+    );
+    assert!(res.is_err() || !tail.is_empty());
+    let _ = path;
+    let mut iso = Iso::open(Cursor::new(tail)).unwrap();
+    assert_eq!(iso.namespace(), Namespace::Udf);
+    let e = iso.lookup("grande.bin").unwrap();
+    assert_eq!(e.size, 4 * 1024 * 1024 * 1024 + 123_456);
+    assert!(e.extents.len() >= 5, "{:?}", e.extents);
+    assert!(e.extents.iter().all(|x| u64::from(x.len) <= 0x3FFF_F800));
+}
+
+/// Guarda só os primeiros `limit` bytes e falha depois, para ler os metadados de imagens enormes.
+struct BoundedSink<'a> {
+    data: &'a mut Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for BoundedSink<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.data.len() >= self.limit {
+            return Err(std::io::Error::other("limite"));
+        }
+        let n = buf.len().min(self.limit - self.data.len());
+        self.data.extend_from_slice(&buf[..n]);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}

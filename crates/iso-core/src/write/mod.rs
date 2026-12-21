@@ -11,6 +11,7 @@ mod layout;
 mod names;
 mod rockridge;
 mod tree;
+mod udf;
 mod verify;
 
 pub use tree::{Attrs, HOLE, Source};
@@ -55,6 +56,8 @@ pub struct BuildOptions {
     pub trailing: Vec<u8>,
     /// Grava Rock Ridge (nomes longos, permissões, links simbólicos) na árvore ISO9660.
     pub rock_ridge: bool,
+    /// Grava também uma partição UDF 1.02 ("UDF bridge"), como nas ISOs do Windows.
+    pub udf: bool,
 }
 
 impl Default for BuildOptions {
@@ -71,6 +74,7 @@ impl Default for BuildOptions {
             system_area: None,
             trailing: Vec::new(),
             rock_ridge: false,
+            udf: false,
         }
     }
 }

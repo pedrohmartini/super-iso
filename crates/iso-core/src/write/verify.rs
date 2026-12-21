@@ -80,6 +80,9 @@ pub(crate) fn verify_image(plan: &Plan, path: &Path) -> Result<()> {
     if plan.options.rock_ridge {
         verify_rock_ridge(plan, &mut iso)?;
     }
+    if plan.udf.is_some() {
+        verify_udf(plan, &mut iso)?;
+    }
 
     if !plan.boot.is_empty() {
         let boot = iso.boot_info()?;
@@ -156,6 +159,62 @@ fn verify_rock_ridge(plan: &Plan, iso: &mut Iso<BufReader<File>>) -> Result<()> 
             .find(|(k, v)| got.get(*k) != Some(v))
             .map(|(k, v)| format!("{k}: esperado {v:?}, lido {:?}", got.get(k)));
         return fail(format!("árvore Rock Ridge diferente ({diff:?})"));
+    }
+    Ok(())
+}
+
+/// Confere a árvore UDF: nomes, tamanhos e onde começam os dados de cada arquivo.
+fn verify_udf(plan: &Plan, iso: &mut Iso<BufReader<File>>) -> Result<()> {
+    iso.set_namespace(Namespace::Udf)
+        .map_err(|e| Error::VerifyFailed(format!("UDF não foi reconhecido: {e}")))?;
+    // caminho -> (é diretório, tamanho, setor inicial dos dados)
+    type Info = (bool, u64, Option<u32>);
+    let mut want: BTreeMap<String, Info> = BTreeMap::new();
+    let mut stack = vec![(0usize, String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        for (name, child) in &plan.dirs[dir].children {
+            let path = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            match *child {
+                Child::Dir(c) => {
+                    want.insert(path.clone(), (true, 0, None));
+                    stack.push((c, path));
+                }
+                Child::File(f) => {
+                    let file = &plan.files[f];
+                    if file.attrs.symlink.is_some() {
+                        continue;
+                    }
+                    let lba = (file.size > 0).then_some(file.lba);
+                    want.insert(path, (false, file.size, lba));
+                }
+            }
+        }
+    }
+    let mut got: BTreeMap<String, Info> = BTreeMap::new();
+    let root = iso.root();
+    iso.walk(&root, &mut |p, e| {
+        let lba = e
+            .extents
+            .first()
+            .filter(|_| !e.is_dir && e.size > 0)
+            .map(|x| x.lba);
+        got.insert(
+            p.to_string(),
+            (e.is_dir, if e.is_dir { 0 } else { e.size }, lba),
+        );
+        Ok(true)
+    })
+    .map_err(|e| Error::VerifyFailed(format!("UDF: falha ao percorrer a árvore: {e}")))?;
+    if got != want {
+        let diff = want
+            .iter()
+            .find(|(k, v)| got.get(*k) != Some(v))
+            .map(|(k, v)| format!("{k}: esperado {v:?}, lido {:?}", got.get(k)));
+        return fail(format!("árvore UDF diferente ({diff:?})"));
     }
     Ok(())
 }

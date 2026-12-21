@@ -67,12 +67,12 @@ impl IsoEditor {
                 info.block_size
             )));
         }
-        if info.has_udf() {
-            return Err(Error::Unsupported(
-                "esta imagem tem UDF (comum nas ISOs do Windows); a edição de UDF ainda não \
-                 existe e regravar sem ele deixaria a ISO inutilizável"
-                    .into(),
-            ));
+        let has_udf = info.has_udf();
+        if has_udf && iso.udf_info().is_none() {
+            return Err(Error::Unsupported(format!(
+                "o UDF desta imagem não pôde ser lido ({}); não é seguro regravar",
+                iso.udf_error().unwrap_or("motivo desconhecido")
+            )));
         }
         let mut warnings = Vec::new();
         let keep_rr = iso.has_rock_ridge() && !opts.drop_rock_ridge;
@@ -85,6 +85,8 @@ impl IsoEditor {
 
         let ns = if keep_rr {
             Namespace::RockRidge
+        } else if has_udf {
+            Namespace::Udf
         } else if iso.has_joliet() {
             Namespace::Joliet
         } else {
@@ -104,6 +106,7 @@ impl IsoEditor {
             system_area: None,
             trailing: Vec::new(),
             rock_ridge: keep_rr,
+            udf: has_udf,
         };
         let mut builder = IsoBuilder::new(options);
 
@@ -177,7 +180,12 @@ impl IsoEditor {
                     return Err(Error::Corrupt(format!("{p}: dados além do fim do arquivo")));
                 }
             }
-            builder.add_existing(p, Source::image(path, ranges), e.size, e.modified, attrs)?;
+            // UDF pode guardar arquivos pequenos dentro do próprio File Entry.
+            let source = match &e.inline_data {
+                Some(data) => Source::Memory(data.clone().into()),
+                None => Source::image(path, ranges),
+            };
+            builder.add_existing(p, source, e.size, e.modified, attrs)?;
         }
 
         // Boot.
@@ -218,7 +226,14 @@ impl IsoEditor {
                         if let Some((_, p)) = hidden.iter().find(|(l, _)| *l == e.load_lba) {
                             p.clone()
                         } else {
-                            let size = hidden_size(e.load_lba, e.sector_count, &partitions);
+                            let mut size = hidden_size(e.load_lba, e.sector_count, &partitions);
+                            // Imagem FAT (ex.: efisys.bin do Windows): o tamanho está no BPB,
+                            // pois a entrada El Torito só declara o que a BIOS carrega.
+                            if let Some(fat) = fat_image_size(&mut raw, at)? {
+                                if at + fat <= file_len {
+                                    size = size.max(fat);
+                                }
+                            }
                             if at + size > file_len {
                                 return Err(Error::Corrupt(format!(
                                     "imagem de boot no setor {} passa do fim do arquivo",
@@ -254,7 +269,13 @@ impl IsoEditor {
         let old_data_end = u32::try_from(data_end)
             .map_err(|_| Error::Corrupt("fim dos dados fora do intervalo".into()))?;
         let tail_start = u64::from(old_data_end) * SECTOR;
-        let tail_len = file_len.saturating_sub(tail_start);
+        // As estruturas UDF são regeneradas; só o GPT de reserva de uma ISO híbrida precisa
+        // da parte final.
+        let tail_len = if has_udf && !hybrid {
+            0
+        } else {
+            file_len.saturating_sub(tail_start)
+        };
         if tail_len > MAX_TRAILING {
             return Err(Error::Unsupported(format!(
                 "há {} MiB de dados depois do volume (partição anexada?); não suportado",
@@ -269,7 +290,6 @@ impl IsoEditor {
             0,
         );
         let old_total = old_data_end + (trailing.len() as u64 / SECTOR) as u32;
-
         builder.options_mut().trailing.clone_from(&trailing);
         if !hybrid && area.iter().all(|&b| b == 0) {
             area.clear();
@@ -466,4 +486,21 @@ fn attrs_from(p: &PosixInfo) -> Attrs {
         ctime: p.ctime,
         symlink: p.symlink.clone(),
     }
+}
+
+/// Tamanho de uma imagem FAT a partir do setor de boot (BPB), se houver uma em `at`.
+fn fat_image_size(raw: &mut File, at: u64) -> Result<Option<u64>> {
+    let mut b = [0u8; 512];
+    raw.seek(SeekFrom::Start(at))?;
+    if raw.read(&mut b)? < b.len() || b[510] != 0x55 || b[511] != 0xaa {
+        return Ok(None);
+    }
+    let bytes_per_sector = u64::from(u16::from_le_bytes([b[11], b[12]]));
+    let total16 = u64::from(u16::from_le_bytes([b[19], b[20]]));
+    let total32 = u64::from(u32::from_le_bytes([b[32], b[33], b[34], b[35]]));
+    let sectors = if total16 != 0 { total16 } else { total32 };
+    let plausible = matches!(bytes_per_sector, 512 | 1024 | 2048 | 4096)
+        && sectors > 0
+        && bytes_per_sector * sectors <= 512 << 20;
+    Ok(plausible.then_some(bytes_per_sector * sectors))
 }

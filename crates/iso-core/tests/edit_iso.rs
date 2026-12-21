@@ -242,29 +242,96 @@ fn rename_errors_leave_tree_unchanged() {
     assert!(ed.exists("docs/a.txt") && ed.exists("docs/grande.bin"));
 }
 
+/// ISO com UDF (como as do Windows): continua com UDF depois da edição, com o conteúdo e o boot.
 #[test]
-fn refuses_udf() {
+fn udf_is_preserved_when_editing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut boot = boot_sector();
+    boot.resize(2048, 0);
+    let mut b = IsoBuilder::new(BuildOptions {
+        udf: true,
+        volume_id: "WIN_TESTE".into(),
+        ..BuildOptions::default()
+    });
+    b.add_file("boot/etfsboot.com", Source::memory(boot))
+        .unwrap();
+    b.add_file("sources/install.wim", Source::memory(payload(700_000, 3)))
+        .unwrap();
+    b.add_file("sources/pt-BR/ação.txt", Source::memory(b"acao".to_vec()))
+        .unwrap();
+    b.add_file("setup.exe", Source::memory(payload(5000, 8)))
+        .unwrap();
+    b.set_boot(vec![BootImage {
+        path: "boot/etfsboot.com".into(),
+        platform: Platform::X86,
+        load_size: Some(4),
+        boot_info_table: false,
+        grub2_boot_info: false,
+    }]);
+    let src = dir.path().join("win.iso");
+    b.write_file(&src, true, &mut |_, _| true).unwrap();
+
+    let mut ed = IsoEditor::open(&src, EditOptions::default()).unwrap();
+    assert!(ed.warnings().is_empty(), "{:?}", ed.warnings());
+    ed.add_file("sources/novo.txt", Source::memory(b"novo".to_vec()))
+        .unwrap();
+    ed.remove("setup.exe").unwrap();
+    ed.rename("sources/pt-BR", "sources/pt-PT").unwrap();
+    let out = dir.path().join("win2.iso");
+    ed.save(&out, true, &mut |_, _| true).unwrap();
+
+    let mut iso = open(&out);
+    assert_eq!(iso.namespace(), iso_core::Namespace::Udf);
+    assert_eq!(iso.udf_info().unwrap().volume_id, "WIN_TESTE");
+    assert_eq!(
+        read_file(&mut iso, "sources/install.wim"),
+        payload(700_000, 3)
+    );
+    assert_eq!(read_file(&mut iso, "sources/pt-PT/ação.txt"), b"acao");
+    assert_eq!(read_file(&mut iso, "sources/novo.txt"), b"novo");
+    assert!(iso.lookup("setup.exe").is_err());
+    let boot = iso.boot_info().unwrap();
+    assert_eq!(
+        boot.el_torito.unwrap().entries[0].path.as_deref(),
+        Some("/boot/etfsboot.com")
+    );
+    if have("qemu-system-x86_64") {
+        assert!(
+            boots_in_qemu(&out),
+            "a ISO com UDF editada deixou de iniciar"
+        );
+    }
+}
+
+/// ISO com UDF feita por outra ferramenta (genisoimage), com Joliet, é editada sem perder o UDF.
+#[test]
+fn genisoimage_udf_image_can_be_edited() {
     if !have("genisoimage") {
         eprintln!("genisoimage ausente: teste ignorado");
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let tree = dir.path().join("t");
-    fs::create_dir(&tree).unwrap();
+    fs::create_dir_all(tree.join("sub")).unwrap();
     fs::write(tree.join("a.txt"), "a").unwrap();
+    fs::write(tree.join("sub/Nome Longo.txt"), "b").unwrap();
     let iso = dir.path().join("x.iso");
     let st = Command::new("genisoimage")
-        .args(["-udf", "-quiet", "-o"])
+        .args(["-udf", "-J", "-quiet", "-o"])
         .arg(&iso)
         .arg(&tree)
         .status()
         .unwrap();
     assert!(st.success());
-    let err = IsoEditor::open(&iso, EditOptions::default()).unwrap_err();
-    assert!(
-        matches!(&err, Error::Unsupported(m) if m.contains("UDF")),
-        "{err:?}"
-    );
+    let mut ed = IsoEditor::open(&iso, EditOptions::default()).unwrap();
+    ed.add_file("sub/novo.txt", Source::memory(b"n".to_vec()))
+        .unwrap();
+    let out = dir.path().join("y.iso");
+    ed.save(&out, true, &mut |_, _| true).unwrap();
+    let mut new = open(&out);
+    assert!(new.udf_info().is_some());
+    assert_eq!(read_file(&mut new, "sub/Nome Longo.txt"), b"b");
+    assert_eq!(read_file(&mut new, "sub/novo.txt"), b"n");
 }
 
 /// ISO com Rock Ridge: nomes longos, permissões e links sobrevivem à edição.

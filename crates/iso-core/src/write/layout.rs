@@ -4,6 +4,7 @@
 use super::names;
 use super::rockridge::{self, Su};
 use super::tree::{Attrs, DirNode, Node, Source};
+use super::udf::{self, UdfPlan};
 use super::{BootImage, BuildOptions, IsoLevel};
 use crate::datetime::DateTime;
 use crate::error::{Error, Result};
@@ -116,6 +117,7 @@ pub(crate) struct Plan {
     /// Área de continuação do Rock Ridge (entradas que não couberam nos registros).
     pub ce_lba: u32,
     pub ce_data: Vec<u8>,
+    pub udf: Option<UdfPlan>,
     /// Setor logo após o último dado de arquivo.
     pub data_end: u32,
     pub total_sectors: u32,
@@ -402,6 +404,7 @@ impl Plan {
         });
         fl.walk(root, 0, "");
         let (dirs, mut files) = (fl.dirs, fl.files);
+        let tree_files = files.len();
         // Dados ocultos vêm depois dos arquivos, com um "caminho" reservado.
         for (i, h) in hidden.iter().enumerate() {
             files.push(FlatFile {
@@ -503,6 +506,17 @@ impl Plan {
         });
         let terminator_lba = cursor;
         cursor += 1;
+        // UDF: marcadores logo depois do terminador; o resto do ISO9660 começa na partição.
+        let vrs_lba = cursor;
+        if options.udf {
+            cursor += 3;
+            if cursor > udf::VDS_MAIN {
+                return Err(Error::Unsupported(
+                    "descritores ISO9660 demais para coexistir com o UDF".into(),
+                ));
+            }
+            cursor = udf::PART_START;
+        }
 
         for ns in std::iter::once(&mut primary).chain(joliet.as_mut()) {
             let pt_sectors = sectors_for(u64::from(ns.pt_size));
@@ -527,6 +541,30 @@ impl Plan {
             cursor += 1;
             cursor - 1
         });
+        // Metadados UDF: File Set, e um File Entry (e dados) por diretório e por arquivo.
+        let mut udf_dirs = None;
+        let mut fsd_lba = 0;
+        let mut file_fe = vec![0u32; files.len()];
+        if options.udf {
+            let mut ud = udf::plan_dirs(&dirs, &files)?;
+            fsd_lba = cursor;
+            cursor += 2;
+            for d in &mut ud {
+                d.fe_lba = cursor;
+                d.data_lba = cursor + 1;
+                cursor = cursor
+                    .checked_add(1 + udf::dir_sectors(d))
+                    .ok_or_else(too_large)?;
+            }
+            for (i, fe) in file_fe.iter_mut().enumerate().take(tree_files) {
+                if files[i].attrs.symlink.is_none() {
+                    *fe = cursor;
+                    cursor += 1;
+                }
+            }
+            udf_dirs = Some(ud);
+        }
+
         // Arquivos de uma ISO editada que apontam para os mesmos trechos (hard links)
         // continuam compartilhando os dados.
         type Key<'a> = (&'a std::path::Path, &'a [(u64, u64)]);
@@ -562,6 +600,21 @@ impl Plan {
         let data_end = cursor;
         let trailing = sectors_for(options.trailing.len() as u64);
         cursor = cursor.checked_add(trailing).ok_or_else(too_large)?;
+        // Segunda âncora UDF no último setor (só quando não há parte final preservada).
+        let avdp2 = (options.udf && trailing == 0).then(|| {
+            cursor += 1;
+            cursor - 1
+        });
+        let udf_plan = udf_dirs.map(|ud| UdfPlan {
+            vrs_lba,
+            fsd_lba,
+            avdp2,
+            part_len: cursor - udf::PART_START - u32::from(avdp2.is_some()),
+            dirs: ud,
+            file_fe,
+            files: tree_files as u32,
+            dir_count: dirs.len() as u32,
+        });
 
         Ok(Plan {
             options: options.clone(),
@@ -578,6 +631,7 @@ impl Plan {
             catalog_lba,
             ce_lba,
             ce_data,
+            udf: udf_plan,
             data_end,
             total_sectors: cursor,
         })
