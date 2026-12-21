@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![allow(clippy::unwrap_used)]
+//! Testes do gerador: a ISO criada é lida de volta pelo nosso leitor e validada
+//! por ferramentas independentes (`isovfy`, `isoinfo`, `xorriso`).
+
+use iso_core::{
+    BootImage, BuildOptions, DateTime, Iso, IsoBuilder, IsoLevel, Namespace, Platform, Source,
+};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Cursor, Read};
+use std::path::Path;
+use std::process::Command;
+
+fn have(tool: &str) -> bool {
+    Command::new(tool).arg("--version").output().is_ok()
+        || Command::new(tool).arg("-version").output().is_ok()
+}
+
+fn opts() -> BuildOptions {
+    BuildOptions {
+        volume_id: "TESTE_BUILD".into(),
+        timestamp: Some(DateTime::from_unix(1_700_000_000)),
+        ..BuildOptions::default()
+    }
+}
+
+fn payload(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
+}
+
+fn sample_files() -> BTreeMap<String, Vec<u8>> {
+    let mut m = BTreeMap::new();
+    m.insert("README.TXT".to_string(), b"leia-me\n".to_vec());
+    m.insert("vazio".to_string(), Vec::new());
+    m.insert("sources/install.wim".to_string(), payload(3_000_000, 1));
+    m.insert(
+        "sources/pt-BR/mensagem ção ü.txt".to_string(),
+        "olá, mundo\n".as_bytes().to_vec(),
+    );
+    m.insert("a/b/c/d/e/f/g/h/i/fundo.bin".to_string(), payload(4097, 2));
+    m.insert("Exatamente 2048.bin".to_string(), payload(2048, 3));
+    for i in 0..300 {
+        m.insert(
+            format!("muitos/arquivo_com_nome_comprido_numero_{i:04}.dat"),
+            payload(i % 11, i as u8),
+        );
+    }
+    m
+}
+
+fn build(files: &BTreeMap<String, Vec<u8>>, options: BuildOptions) -> IsoBuilder {
+    let mut b = IsoBuilder::new(options);
+    for (path, data) in files {
+        b.add_file(path, Source::memory(data.clone())).unwrap();
+    }
+    b
+}
+
+fn to_bytes(b: &IsoBuilder) -> Vec<u8> {
+    let mut out = Vec::new();
+    b.write(&mut out, &mut |_, _| true).unwrap();
+    out
+}
+
+fn read_all(iso: &mut Iso<Cursor<Vec<u8>>>) -> BTreeMap<String, Vec<u8>> {
+    let root = iso.root();
+    let mut files = Vec::new();
+    iso.walk(&root, &mut |p, e| {
+        if !e.is_dir {
+            files.push((p.to_string(), e.clone()));
+        }
+        Ok(true)
+    })
+    .unwrap();
+    files
+        .into_iter()
+        .map(|(p, e)| {
+            let mut d = Vec::new();
+            iso.open_file(&e).unwrap().read_to_end(&mut d).unwrap();
+            (p, d)
+        })
+        .collect()
+}
+
+#[test]
+fn joliet_tree_round_trips_with_our_reader() {
+    let files = sample_files();
+    let bytes = to_bytes(&build(&files, opts()));
+    assert_eq!(bytes.len() % 2048, 0);
+    let mut iso = Iso::open(Cursor::new(bytes)).unwrap();
+    assert_eq!(iso.namespace(), Namespace::Joliet);
+    assert_eq!(iso.info().volume_id, "TESTE_BUILD");
+    assert_eq!(iso.info().joliet_level, Some(3));
+    // Joliet preserva os nomes (menos os caracteres proibidos, ausentes aqui).
+    assert_eq!(read_all(&mut iso), files);
+}
+
+#[test]
+fn primary_tree_has_valid_8_3_style_names() {
+    let files = sample_files();
+    let bytes = to_bytes(&build(
+        &files,
+        BuildOptions {
+            level: IsoLevel::L1,
+            ..opts()
+        },
+    ));
+    let mut iso = Iso::open(Cursor::new(bytes)).unwrap();
+    iso.set_namespace(Namespace::Primary).unwrap();
+    let got = read_all(&mut iso);
+    // Mesma quantidade e mesmos conteúdos, com nomes saneados (únicos).
+    assert_eq!(got.len(), files.len());
+    let mut a: Vec<_> = got.values().collect();
+    let mut b: Vec<_> = files.values().collect();
+    a.sort();
+    b.sort();
+    assert_eq!(a, b);
+    for path in got.keys() {
+        for comp in path.split('/') {
+            let (stem, ext) = comp.rsplit_once('.').unwrap_or((comp, ""));
+            assert!(stem.len() <= 8 && ext.len() <= 3, "{path}");
+            assert!(
+                comp.chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_' || c == '.'),
+                "{path}"
+            );
+        }
+    }
+    assert!(got.contains_key("README.TXT"));
+}
+
+#[test]
+fn output_is_reproducible_with_fixed_timestamp() {
+    let files = sample_files();
+    assert_eq!(
+        to_bytes(&build(&files, opts())),
+        to_bytes(&build(&files, opts()))
+    );
+}
+
+#[test]
+fn isovfy_and_isoinfo_accept_the_image() {
+    if !have("isovfy") || !have("isoinfo") {
+        eprintln!("isovfy/isoinfo ausentes: teste ignorado");
+        return;
+    }
+    let files = sample_files();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.iso");
+    build(&files, opts())
+        .write_file(&path, true, &mut |_, _| true)
+        .unwrap();
+
+    let vfy = Command::new("isovfy").arg(&path).output().unwrap();
+    let report =
+        String::from_utf8_lossy(&vfy.stdout).to_string() + &String::from_utf8_lossy(&vfy.stderr);
+    assert!(vfy.status.success(), "isovfy: {report}");
+    assert!(report.contains("No errors found"), "isovfy: {report}");
+
+    // isoinfo lê a árvore Joliet (-J) e a ISO9660 pura.
+    let j = Command::new("isoinfo")
+        .args(["-J", "-l", "-i"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let listing = String::from_utf8_lossy(&j.stdout);
+    assert!(
+        listing.contains("install.wim") && listing.contains("fundo.bin"),
+        "{listing}"
+    );
+    let p = Command::new("isoinfo")
+        .args(["-l", "-i"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&p.stdout).contains("INSTALL.WIM;1"));
+    let d = Command::new("isoinfo")
+        .args(["-d", "-i"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let info = String::from_utf8_lossy(&d.stdout);
+    assert!(info.contains("Joliet with UCS level 3"), "{info}");
+    assert!(info.contains("TESTE_BUILD"), "{info}");
+}
+
+#[test]
+fn xorriso_extracts_identical_files() {
+    if !have("xorriso") {
+        eprintln!("xorriso ausente: teste ignorado");
+        return;
+    }
+    let files = sample_files();
+    let dir = tempfile::tempdir().unwrap();
+    let iso = dir.path().join("t.iso");
+    build(&files, opts())
+        .write_file(&iso, true, &mut |_, _| true)
+        .unwrap();
+    let out = dir.path().join("out");
+    let st = Command::new("xorriso")
+        .args(["-osirrox", "on", "-indev"])
+        .arg(&iso)
+        .args(["-extract", "/"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "{}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    for (path, data) in &files {
+        // xorriso lê a árvore Joliet por padrão quando não há Rock Ridge.
+        let got = fs::read(out.join(path))
+            .or_else(|_| fs::read(out.join(path.to_uppercase())))
+            .unwrap_or_else(|_| panic!("faltou {path}"));
+        assert_eq!(&got, data, "{path}");
+    }
+}
+
+#[test]
+fn bootable_image_matches_xorriso_report() {
+    let mut files = BTreeMap::new();
+    files.insert("boot/etfsboot.com".to_string(), vec![0x90; 4096]);
+    files.insert("efi/boot/efi.img".to_string(), vec![0u8; 65536]);
+    files.insert("readme.txt".to_string(), b"oi\n".to_vec());
+    // Arquivo vazio que vem antes e repete o endereço da primeira imagem de boot.
+    files.insert("aaa_vazio".to_string(), Vec::new());
+    let mut b = build(&files, opts());
+    b.set_boot(vec![
+        BootImage {
+            path: "boot/etfsboot.com".into(),
+            platform: Platform::X86,
+            load_size: Some(8),
+            boot_info_table: false,
+        },
+        BootImage {
+            path: "/efi/boot/efi.img".into(),
+            platform: Platform::Efi,
+            load_size: None,
+            boot_info_table: false,
+        },
+    ]);
+    let bytes = to_bytes(&b);
+
+    let mut iso = Iso::open(Cursor::new(bytes.clone())).unwrap();
+    let boot = iso.boot_info().unwrap();
+    assert!(boot.bios_bootable() && boot.uefi_bootable());
+    let c = boot.el_torito.unwrap();
+    assert!(c.checksum_ok && c.warnings.is_empty(), "{:?}", c.warnings);
+    assert_eq!(c.entries[0].sector_count, 8);
+    assert_eq!(c.entries[1].sector_count, 128);
+    assert_eq!(c.entries[0].path.as_deref(), Some("/boot/etfsboot.com"));
+    assert_eq!(c.entries[1].path.as_deref(), Some("/efi/boot/efi.img"));
+
+    if have("xorriso") {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("b.iso");
+        fs::write(&p, &bytes).unwrap();
+        let r = Command::new("xorriso")
+            .args(["-indev"])
+            .arg(&p)
+            .args(["-report_el_torito", "plain"])
+            .output()
+            .unwrap();
+        let rep = String::from_utf8_lossy(&r.stdout);
+        assert!(
+            rep.contains("El Torito boot img :   1  BIOS  y   none"),
+            "{rep}"
+        );
+        assert!(
+            rep.contains("El Torito boot img :   2  UEFI  y   none"),
+            "{rep}"
+        );
+        assert!(
+            rep.contains("/boot/etfsboot.com") && rep.contains("/efi/boot/efi.img"),
+            "{rep}"
+        );
+    }
+}
+
+#[test]
+fn boot_info_table_is_patched_for_isolinux() {
+    let mut files = BTreeMap::new();
+    let isolinux = payload(5000, 7);
+    files.insert("isolinux/isolinux.bin".to_string(), isolinux.clone());
+    let mut b = build(&files, opts());
+    b.set_boot(vec![BootImage {
+        path: "isolinux/isolinux.bin".into(),
+        platform: Platform::X86,
+        load_size: None,
+        boot_info_table: true,
+    }]);
+    let bytes = to_bytes(&b);
+    let mut iso = Iso::open(Cursor::new(bytes)).unwrap();
+    let e = iso.lookup("isolinux/isolinux.bin").unwrap();
+    let mut got = Vec::new();
+    iso.open_file(&e).unwrap().read_to_end(&mut got).unwrap();
+    let lba = e.extents[0].lba;
+    assert_eq!(u32::from_le_bytes(got[8..12].try_into().unwrap()), 16);
+    assert_eq!(u32::from_le_bytes(got[12..16].try_into().unwrap()), lba);
+    assert_eq!(u32::from_le_bytes(got[16..20].try_into().unwrap()), 5000);
+    let sum = isolinux[64..].chunks(4).fold(0u32, |a, w| {
+        let mut x = [0u8; 4];
+        x[..w.len()].copy_from_slice(w);
+        a.wrapping_add(u32::from_le_bytes(x))
+    });
+    assert_eq!(u32::from_le_bytes(got[20..24].try_into().unwrap()), sum);
+    assert_eq!(&got[..8], &isolinux[..8]);
+    assert_eq!(&got[64..], &isolinux[64..]);
+}
+
+#[test]
+fn files_above_4gib_use_multiple_extents() {
+    // Nenhum byte é gravado: só o layout (o arquivo é feito de zeros).
+    let size: u64 = 5 * 1024 * 1024 * 1024 + 123;
+    let mut b = IsoBuilder::new(opts());
+    b.add_file("grande.bin", Source::Zeros(size)).unwrap();
+    b.add_file("pequeno.txt", Source::memory(b"x".to_vec()))
+        .unwrap();
+    let total = b.volume_size_bytes().unwrap();
+    assert!(total > size && total < size + 1_000_000);
+
+    // Com nível 1 ou 2 é recusado.
+    let mut b1 = IsoBuilder::new(BuildOptions {
+        level: IsoLevel::L2,
+        ..opts()
+    });
+    b1.add_file("grande.bin", Source::Zeros(size)).unwrap();
+    assert!(b1.volume_size_bytes().is_err());
+}
+
+#[test]
+fn write_file_is_atomic_and_cleans_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("final.iso");
+    fs::write(&dest, b"conteudo antigo").unwrap();
+
+    // Cancelar no meio: o destino antigo fica intacto e não sobra temporário.
+    let files = sample_files();
+    let b = build(&files, opts());
+    let mut calls = 0;
+    let r = b.write_file(&dest, true, &mut |_, _| {
+        calls += 1;
+        calls < 3
+    });
+    assert!(matches!(r, Err(iso_core::Error::Cancelled)), "{r:?}");
+    assert_eq!(fs::read(&dest).unwrap(), b"conteudo antigo");
+    let leftovers: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(leftovers.len(), 1, "{leftovers:?}");
+
+    // Origem em disco que some antes de gravar: erro, destino intacto.
+    let src = dir.path().join("origem.bin");
+    fs::write(&src, vec![1u8; 10_000]).unwrap();
+    let mut b2 = IsoBuilder::new(opts());
+    b2.add_file("x.bin", Source::path(&src)).unwrap();
+    fs::write(&src, vec![1u8; 5]).unwrap(); // mudou de tamanho
+    let r = b2.write_file(&dest, true, &mut |_, _| true);
+    assert!(matches!(r, Err(iso_core::Error::SourceChanged(_))), "{r:?}");
+    assert_eq!(fs::read(&dest).unwrap(), b"conteudo antigo");
+
+    // Sucesso: substitui o destino.
+    build(&files, opts())
+        .write_file(&dest, true, &mut |_, _| true)
+        .unwrap();
+    assert!(Iso::open(Cursor::new(fs::read(&dest).unwrap())).is_ok());
+}
+
+#[test]
+fn builder_rejects_bad_names_and_conflicts() {
+    let mut b = IsoBuilder::new(opts());
+    for bad in ["", "/", "a/../b", "..", "a\0b"] {
+        assert!(b.add_file(bad, Source::memory(vec![1])).is_err(), "{bad:?}");
+    }
+    b.add_file("pasta/arquivo", Source::memory(vec![1]))
+        .unwrap();
+    assert!(b.add_file("pasta", Source::memory(vec![1])).is_err());
+    assert!(
+        b.add_file("pasta/arquivo/filho", Source::memory(vec![1]))
+            .is_err()
+    );
+    assert!(b.remove("pasta/arquivo").unwrap());
+    assert!(!b.remove("pasta/arquivo").unwrap());
+    // Imagem de boot inexistente.
+    b.set_boot(vec![BootImage {
+        path: "nada".into(),
+        platform: Platform::X86,
+        load_size: None,
+        boot_info_table: false,
+    }]);
+    assert!(b.volume_size_bytes().is_err());
+}
+
+#[test]
+fn add_dir_from_disk_imports_tree_and_skips_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("sub/deep")).unwrap();
+    fs::write(src.join("a.txt"), b"a").unwrap();
+    fs::write(src.join("sub/deep/b.txt"), b"bb").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("a.txt", src.join("link")).unwrap();
+    let mut b = IsoBuilder::new(opts());
+    let warnings = b.add_dir_from_disk(&src, "").unwrap();
+    #[cfg(unix)]
+    assert_eq!(warnings.len(), 1);
+    let mut iso = Iso::open(Cursor::new(to_bytes(&b))).unwrap();
+    let got = read_all(&mut iso);
+    assert_eq!(
+        got.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["a.txt", "sub/deep/b.txt"]
+    );
+    let _ = Path::new("");
+}
+
+#[test]
+fn empty_image_is_valid() {
+    let b = IsoBuilder::new(opts());
+    let mut iso = Iso::open(Cursor::new(to_bytes(&b))).unwrap();
+    assert!(read_all(&mut iso).is_empty());
+}
