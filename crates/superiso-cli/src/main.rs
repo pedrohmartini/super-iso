@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use iso_core::{Entry, Iso, Namespace};
+use iso_core::{BootInfo, Entry, Iso, Namespace, mbr_type_name};
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -33,6 +33,12 @@ enum Ns {
 enum Command {
     /// Mostra informações do volume (rótulo, tamanho, Joliet, boot, UDF)
     Info { iso: PathBuf },
+    /// Mostra como a imagem inicia: El Torito (BIOS/UEFI) e MBR/GPT híbrido
+    BootInfo {
+        iso: PathBuf,
+        #[arg(long, value_enum, default_value = "auto")]
+        names: Ns,
+    },
     /// Lista arquivos e diretórios
     Ls {
         iso: PathBuf,
@@ -93,6 +99,7 @@ fn main() {
 fn run() -> Result<()> {
     match Cli::parse().command {
         Command::Info { iso } => info(&iso),
+        Command::BootInfo { iso, names } => boot_info(&iso, names),
         Command::Ls {
             iso,
             path,
@@ -196,6 +203,125 @@ fn info(path: &Path) -> Result<()> {
             Namespace::Primary => "ISO9660",
         }
     );
+    Ok(())
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b { "sim" } else { "não" }
+}
+
+fn boot_info(path: &Path, names: Ns) -> Result<()> {
+    let mut iso = open(path, names)?;
+    let boot: BootInfo = iso.boot_info()?;
+
+    outln!("Boot BIOS:     {}", yes_no(boot.bios_bootable()));
+    outln!("Boot UEFI:     {}", yes_no(boot.uefi_bootable()));
+    outln!("Híbrida (USB): {}", yes_no(boot.is_hybrid()));
+
+    outln!();
+    match (&boot.el_torito, &boot.el_torito_error) {
+        (Some(c), _) => {
+            let ok = if c.checksum_ok {
+                "checksum ok"
+            } else {
+                "CHECKSUM INVÁLIDO"
+            };
+            outln!(
+                "El Torito (catálogo no setor {}, {}, {ok})",
+                c.catalog_lba,
+                c.validation_platform
+            );
+            if !c.validation_id.is_empty() {
+                outln!("  criado por: {:?}", c.validation_id);
+            }
+            for (i, e) in c.entries.iter().enumerate() {
+                let mut line = format!("  #{} {}: {}", i + 1, e.platform, e.media);
+                if !e.bootable {
+                    line.push_str(", NÃO inicializável");
+                }
+                outln!("{line}");
+                let seg = if e.load_segment == 0 {
+                    0x07c0
+                } else {
+                    e.load_segment
+                };
+                outln!(
+                    "      imagem: setor {} ({}), carrega {} setor(es) de 512 B em 0x{seg:04X}",
+                    e.load_lba,
+                    e.path
+                        .as_deref()
+                        .unwrap_or("arquivo não localizado na árvore"),
+                    e.sector_count
+                );
+                if !e.section_id.is_empty() {
+                    outln!("      seção: {:?}", e.section_id);
+                }
+            }
+            for w in &c.warnings {
+                outln!("  aviso: {w}");
+            }
+        }
+        (None, Some(why)) => outln!("El Torito: presente, mas ilegível ({why})"),
+        (None, None) => outln!("El Torito: não"),
+    }
+
+    outln!();
+    let h = &boot.hybrid;
+    outln!(
+        "Área de sistema (32 KiB iniciais): {}",
+        if h.system_area_used {
+            "com dados"
+        } else {
+            "vazia"
+        }
+    );
+    match &h.mbr {
+        Some(m) => {
+            let code = if m.bootcode_present {
+                "com código de boot"
+            } else {
+                "sem código de boot"
+            };
+            outln!("MBR: sim ({code})");
+            for p in &m.partitions {
+                let kind = mbr_type_name(p.kind).map_or(String::new(), |n| format!(" {n}"));
+                outln!(
+                    "  {}{} tipo 0x{:02X}{kind}: setores {}..{} ({})",
+                    p.index,
+                    if p.active { "*" } else { " " },
+                    p.kind,
+                    p.start_lba,
+                    u64::from(p.start_lba) + u64::from(p.sector_count) - 1,
+                    human(u64::from(p.sector_count) * 512)
+                );
+            }
+        }
+        None => outln!("MBR: não"),
+    }
+    match &h.gpt {
+        Some(g) => {
+            outln!(
+                "GPT: sim (disco {}, CRC {})",
+                g.disk_guid,
+                if g.crc_ok { "ok" } else { "INVÁLIDO" }
+            );
+            for (i, p) in g.partitions.iter().enumerate() {
+                outln!(
+                    "  {}: {} setores {}..{} {}",
+                    i + 1,
+                    p.type_name.unwrap_or(&p.type_guid),
+                    p.first_lba,
+                    p.last_lba,
+                    if p.name.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{:?}", p.name)
+                    }
+                );
+            }
+        }
+        None => outln!("GPT: não"),
+    }
     Ok(())
 }
 
