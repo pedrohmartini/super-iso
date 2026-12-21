@@ -7,7 +7,7 @@ corrompem ou perdem o trabalho. O princípio do SuperISO é **nunca modificar a
 ISO original no lugar**: as edições acontecem numa árvore virtual e o resultado
 é gravado num arquivo temporário, verificado e só então renomeado.
 
-> Estado: em desenvolvimento inicial. Hoje só **lê** imagens.
+> Estado: em desenvolvimento inicial. Hoje só **lê** imagens (ISO9660, Joliet e UDF).
 
 ## Recursos
 
@@ -15,7 +15,8 @@ ISO original no lugar**: as edições acontecem numa árvore virtual e o resulta
 |---|---|
 | Leitura ISO9660 + Joliet | ✅ |
 | Detecção de El Torito (boot) e UDF | ✅ |
-| Leitura de UDF (ISOs do Windows) | 🚧 em andamento |
+| Leitura de UDF 1.02–2.01 (ISOs do Windows, "UDF bridge") | ✅ |
+| UDF 2.50+ (partição de metadados) e VAT | ⬜ (erro claro ao encontrar) |
 | Rock Ridge | ⬜ |
 | Gravação / edição (adicionar, remover, renomear) | ⬜ |
 | Preservar boot BIOS/UEFI ao editar | ⬜ |
@@ -29,6 +30,9 @@ superiso ls    imagem.iso /sources -lR
 superiso extract imagem.iso /sources -o saida/
 superiso cat   imagem.iso /README.TXT
 ```
+
+Por padrão os nomes vêm do UDF (se existir), depois Joliet, depois ISO9660.
+Use `--names primary|joliet|udf` para escolher.
 
 ## Compilar
 
