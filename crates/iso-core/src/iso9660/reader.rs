@@ -216,7 +216,12 @@ impl<R: Read + Seek> Iso<R> {
             let root = self.root();
             // Uma árvore ilegível não impede mostrar o catálogo, só os caminhos.
             let _ = self.walk(&root, &mut |path, e| {
-                if let Some(x) = e.extents.first().filter(|x| !e.is_dir && !x.sparse) {
+                // Arquivos vazios não ocupam setor e podem repetir o endereço de outro.
+                if let Some(x) = e
+                    .extents
+                    .first()
+                    .filter(|x| !e.is_dir && e.size > 0 && !x.sparse)
+                {
                     if wanted.contains(&x.lba) {
                         found.entry(x.lba).or_insert_with(|| format!("/{path}"));
                     }
