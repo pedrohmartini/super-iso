@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use iso_core::{BootInfo, Entry, Iso, Namespace, mbr_type_name};
+use iso_core::{
+    BootImage, BootInfo, BuildOptions, DateTime, Entry, Iso, IsoBuilder, IsoLevel, Namespace,
+    Platform, mbr_type_name,
+};
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
@@ -29,8 +32,59 @@ enum Ns {
     Udf,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum Level {
+    #[value(name = "1")]
+    L1,
+    #[value(name = "2")]
+    L2,
+    #[value(name = "3")]
+    L3,
+}
+
 #[derive(Subcommand)]
 enum Command {
+    /// Cria uma ISO (ISO9660 + Joliet, com boot opcional) a partir de uma pasta
+    Build {
+        /// Pasta cujo conteúdo vira a raiz da imagem
+        dir: PathBuf,
+        /// Arquivo ISO a criar
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Rótulo do volume
+        #[arg(long, default_value = "CDROM")]
+        volume_id: String,
+        /// Não gera a árvore Joliet (nomes longos para o Windows)
+        #[arg(long)]
+        no_joliet: bool,
+        /// Nível de nomes ISO9660 (o 3 permite arquivos acima de 4 GiB)
+        #[arg(long, value_enum, default_value = "3")]
+        level: Level,
+        /// Imagem de boot BIOS (caminho dentro da pasta, ex.: boot/etfsboot.com)
+        #[arg(long, value_name = "CAMINHO")]
+        boot_bios: Option<String>,
+        /// Imagem de boot UEFI (ex.: efi/boot/efiboot.img)
+        #[arg(long, value_name = "CAMINHO")]
+        boot_efi: Option<String>,
+        /// Setores de 512 B carregados na imagem BIOS (padrão: 4)
+        #[arg(long)]
+        boot_load_size: Option<u16>,
+        /// Grava a "boot info table" na imagem BIOS (isolinux)
+        #[arg(long)]
+        boot_info_table: bool,
+        /// Arquivo de até 32 KiB para os primeiros setores (ex.: MBR híbrido)
+        #[arg(long, value_name = "ARQUIVO")]
+        system_area: Option<PathBuf>,
+        /// Data fixa em segundos Unix (imagens reproduzíveis); também lê SOURCE_DATE_EPOCH
+        #[arg(long)]
+        timestamp: Option<i64>,
+        /// Não reabre e confere a imagem depois de gravar
+        #[arg(long)]
+        no_verify: bool,
+        /// Sobrescreve o arquivo de saída se ele já existir
+        #[arg(short, long)]
+        force: bool,
+    },
     /// Mostra informações do volume (rótulo, tamanho, Joliet, boot, UDF)
     Info { iso: PathBuf },
     /// Mostra como a imagem inicia: El Torito (BIOS/UEFI) e MBR/GPT híbrido
@@ -98,6 +152,35 @@ fn main() {
 
 fn run() -> Result<()> {
     match Cli::parse().command {
+        Command::Build {
+            dir,
+            output,
+            volume_id,
+            no_joliet,
+            level,
+            boot_bios,
+            boot_efi,
+            boot_load_size,
+            boot_info_table,
+            system_area,
+            timestamp,
+            no_verify,
+            force,
+        } => build(&BuildArgs {
+            dir,
+            output,
+            volume_id,
+            no_joliet,
+            level,
+            boot_bios,
+            boot_efi,
+            boot_load_size,
+            boot_info_table,
+            system_area,
+            timestamp,
+            no_verify,
+            force,
+        }),
         Command::Info { iso } => info(&iso),
         Command::BootInfo { iso, names } => boot_info(&iso, names),
         Command::Ls {
@@ -201,6 +284,120 @@ fn info(path: &Path) -> Result<()> {
             Namespace::Udf => "UDF",
             Namespace::Joliet => "Joliet",
             Namespace::Primary => "ISO9660",
+        }
+    );
+    Ok(())
+}
+
+struct BuildArgs {
+    dir: PathBuf,
+    output: PathBuf,
+    volume_id: String,
+    no_joliet: bool,
+    level: Level,
+    boot_bios: Option<String>,
+    boot_efi: Option<String>,
+    boot_load_size: Option<u16>,
+    boot_info_table: bool,
+    system_area: Option<PathBuf>,
+    timestamp: Option<i64>,
+    no_verify: bool,
+    force: bool,
+}
+
+fn build(a: &BuildArgs) -> Result<()> {
+    if !a.dir.is_dir() {
+        bail!("{} não é uma pasta", a.dir.display());
+    }
+    if a.output.exists() && !a.force {
+        bail!(
+            "{} já existe (use --force para sobrescrever)",
+            a.output.display()
+        );
+    }
+    // A saída não pode estar dentro da origem: ela se incluiria na própria imagem.
+    let src = a.dir.canonicalize()?;
+    let out_dir = a
+        .output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if out_dir.canonicalize()?.starts_with(&src) {
+        bail!("o arquivo de saída está dentro da pasta de origem; escolha outro destino");
+    }
+
+    let timestamp = a
+        .timestamp
+        .or_else(|| {
+            std::env::var("SOURCE_DATE_EPOCH")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+        })
+        .map(DateTime::from_unix);
+    let system_area = a
+        .system_area
+        .as_ref()
+        .map(|p| fs::read(p).with_context(|| format!("não foi possível ler {}", p.display())))
+        .transpose()?;
+    let mut builder = IsoBuilder::new(BuildOptions {
+        volume_id: a.volume_id.clone(),
+        joliet: !a.no_joliet,
+        level: match a.level {
+            Level::L1 => IsoLevel::L1,
+            Level::L2 => IsoLevel::L2,
+            Level::L3 => IsoLevel::L3,
+        },
+        timestamp,
+        system_area,
+        ..BuildOptions::default()
+    });
+    let warnings = builder.add_dir_from_disk(&a.dir, "")?;
+    for w in &warnings {
+        eprintln!("aviso: {w}");
+    }
+
+    let mut boot = Vec::new();
+    if let Some(path) = &a.boot_bios {
+        boot.push(BootImage {
+            path: path.clone(),
+            platform: Platform::X86,
+            load_size: a.boot_load_size,
+            boot_info_table: a.boot_info_table,
+        });
+    }
+    if let Some(path) = &a.boot_efi {
+        boot.push(BootImage {
+            path: path.clone(),
+            platform: Platform::Efi,
+            load_size: None,
+            boot_info_table: false,
+        });
+    }
+    builder.set_boot(boot);
+
+    let total = builder.volume_size_bytes()?;
+    eprintln!("Criando {} ({})", a.output.display(), human(total));
+    let tty = io::stderr().is_terminal();
+    let mut last_pct = u64::MAX;
+    builder
+        .write_file(&a.output, !a.no_verify, &mut |done, total| {
+            let pct = done * 100 / total.max(1);
+            if tty && pct != last_pct {
+                last_pct = pct;
+                eprint!("\r  {pct:>3}%");
+            }
+            true
+        })
+        .with_context(|| format!("falha ao criar {}", a.output.display()))?;
+    if tty {
+        eprintln!("\r  100%");
+    }
+    eprintln!(
+        "Pronto{}.",
+        if a.no_verify {
+            ""
+        } else {
+            " (imagem verificada)"
         }
     );
     Ok(())
