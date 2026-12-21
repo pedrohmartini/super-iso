@@ -23,8 +23,10 @@ ISO original no lugar**: as edições acontecem numa árvore virtual e o resulta
 | Rock Ridge (leitura e gravação) | ⬜ |
 | Gravar UDF ("UDF bridge" das ISOs do Windows) | ⬜ |
 | Gerar MBR/GPT híbrido (hoje só aceita `--system-area` pronto) | ⬜ |
-| Edição de ISO existente (adicionar, remover, renomear) | ⬜ |
-| Preservar boot BIOS/UEFI ao editar | ⬜ |
+| **Editar ISO existente** (`edit`: adicionar, remover, mover) em ISO9660/Joliet | ✅ |
+| Preservar boot BIOS/UEFI e MBR/GPT híbrido ao editar | ✅ |
+| Editar ISOs com Rock Ridge (Debian, Ubuntu, pfSense) sem perder nomes e permissões | ⬜ (recusa por padrão) |
+| Editar ISOs com UDF (Windows) | ⬜ (recusa) |
 | Interface gráfica (GTK4 no Linux, Slint no Windows) | ⬜ |
 
 ## Uso
@@ -34,6 +36,8 @@ superiso info  imagem.iso
 superiso build pasta/ -o nova.iso --volume-id MEU_DISCO \
     --boot-bios boot/etfsboot.com --boot-efi efi/boot/efiboot.img
 superiso boot-info imagem.iso
+superiso edit  imagem.iso -o editada.iso \
+    --add driver.sys sources/ --rm autorun.inf --mv leia.txt docs/leia.txt
 superiso ls    imagem.iso /sources -lR
 superiso extract imagem.iso /sources -o saida/
 superiso cat   imagem.iso /README.TXT
@@ -41,6 +45,22 @@ superiso cat   imagem.iso /README.TXT
 
 Por padrão os nomes vêm do UDF (se existir), depois Joliet, depois ISO9660.
 Use `--names primary|joliet|udf` para escolher.
+
+### Editar uma ISO
+
+`superiso edit` nunca altera a original: carrega a árvore, aplica as mudanças (na ordem
+`--rm`, `--mv`, `--mkdir`, `--add`, `--add-dir`) e grava uma imagem nova, conferida antes
+de aparecer. Use `-o ARQUIVO` para uma cópia ou `--in-place` para substituir a própria
+ISO (só depois de a nova estar pronta e verificada). `--dry-run` mostra o resultado sem gravar.
+
+O boot é preservado: as imagens El Torito (inclusive as que não aparecem em nenhuma pasta,
+como a EFI das ISOs do Ubuntu) são copiadas, a "boot info table" do isolinux e a marca do
+GRUB2 são atualizadas, e as partições do MBR/GPT híbrido (inclusive o GPT de reserva) são
+ajustadas ao novo layout, para a ISO continuar funcionando gravada num pendrive.
+
+**Limites atuais:** ISOs com **UDF** (Windows) e com **Rock Ridge** (Linux/BSD) são
+recusadas, porque regravá-las sem essas estruturas as deixaria inutilizáveis. Para Rock
+Ridge existe `--drop-rock-ridge`, que aceita perder nomes longos, permissões e links.
 
 ## Compilar
 
