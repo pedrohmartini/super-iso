@@ -15,6 +15,7 @@ ISO original no lugar**: as edições acontecem numa árvore virtual e o resulta
 |---|---|
 | Leitura ISO9660 + Joliet | ✅ |
 | Detecção de El Torito (boot) e UDF | ✅ |
+| `boot-info`: entradas BIOS/UEFI do El Torito e MBR/GPT híbrido | ✅ |
 | Leitura de UDF 1.02–2.01 (ISOs do Windows, "UDF bridge") | ✅ |
 | UDF 2.50+ (partição de metadados) e VAT | ⬜ (erro claro ao encontrar) |
 | Rock Ridge | ⬜ |
@@ -26,6 +27,7 @@ ISO original no lugar**: as edições acontecem numa árvore virtual e o resulta
 
 ```
 superiso info  imagem.iso
+superiso boot-info imagem.iso
 superiso ls    imagem.iso /sources -lR
 superiso extract imagem.iso /sources -o saida/
 superiso cat   imagem.iso /README.TXT
