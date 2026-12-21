@@ -570,9 +570,14 @@ fn cat(path: &Path, file: &str, names: Ns) -> Result<()> {
     let mut r = iso.open_file(&entry)?;
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    io::copy(&mut r, &mut out)?;
-    out.flush()?;
-    Ok(())
+    let done = io::copy(&mut r, &mut out)
+        .map(|_| ())
+        .and_then(|()| out.flush());
+    match done {
+        // Quem lê fechou o pipe (ex.: `| head`): não é erro.
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        other => Ok(other?),
+    }
 }
 
 /// Nome de componente seguro para criar no disco (evita `..`, `/`, etc.).
