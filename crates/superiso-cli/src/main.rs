@@ -18,12 +18,14 @@ struct Cli {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Ns {
-    /// Joliet se existir, senão ISO9660 puro
+    /// UDF se existir, senão Joliet, senão ISO9660 puro
     Auto,
     /// ISO9660 puro (nomes 8.3)
     Primary,
     /// Joliet (nomes longos/Unicode)
     Joliet,
+    /// UDF (ISOs do Windows)
+    Udf,
 }
 
 #[derive(Subcommand)]
@@ -69,6 +71,17 @@ enum Command {
     },
 }
 
+/// Como `println!`, mas encerra em silêncio se a saída for fechada
+/// (ex.: `superiso ls x.iso | head`), em vez de entrar em pânico.
+macro_rules! outln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        if let Err(e) = writeln!(io::stdout().lock(), $($arg)*) {
+            std::process::exit(if e.kind() == io::ErrorKind::BrokenPipe { 0 } else { 1 });
+        }
+    }};
+}
+
 fn main() {
     if let Err(e) = run() {
         eprintln!("erro: {e:#}");
@@ -106,6 +119,7 @@ fn open(path: &Path, names: Ns) -> Result<Iso<BufReader<File>>> {
         Ns::Auto => {}
         Ns::Primary => iso.set_namespace(Namespace::Primary)?,
         Ns::Joliet => iso.set_namespace(Namespace::Joliet)?,
+        Ns::Udf => iso.set_namespace(Namespace::Udf)?,
     }
     Ok(iso)
 }
@@ -135,35 +149,52 @@ fn info(path: &Path) -> Result<()> {
             s.to_string()
         }
     };
-    println!("Rótulo:        {}", opt(&i.volume_id));
-    println!("Sistema:       {}", opt(&i.system_id));
-    println!("Publicador:    {}", opt(&i.publisher_id));
-    println!("Aplicativo:    {}", opt(&i.application_id));
-    println!(
+    outln!("Rótulo:        {}", opt(&i.volume_id));
+    outln!("Sistema:       {}", opt(&i.system_id));
+    outln!("Publicador:    {}", opt(&i.publisher_id));
+    outln!("Aplicativo:    {}", opt(&i.application_id));
+    outln!(
         "Tamanho:       {} ({} blocos de {} B)",
         human(i.volume_size_bytes()),
         i.volume_space_blocks,
         i.block_size
     );
     if let Some(d) = i.created {
-        println!("Criada em:     {d}");
+        outln!("Criada em:     {d}");
     }
     if let Some(d) = i.modified {
-        println!("Modificada em: {d}");
+        outln!("Modificada em: {d}");
     }
     match i.joliet_level {
-        Some(l) => println!("Joliet:        sim (nível {l})"),
-        None => println!("Joliet:        não"),
+        Some(l) => outln!("Joliet:        sim (nível {l})"),
+        None => outln!("Joliet:        não"),
     }
     match i.boot_catalog_lba {
-        Some(l) => println!("Bootável:      sim (El Torito, catálogo no setor {l})"),
-        None => println!("Bootável:      não (sem El Torito)"),
+        Some(l) => outln!("Bootável:      sim (El Torito, catálogo no setor {l})"),
+        None => outln!("Bootável:      não (sem El Torito)"),
     }
-    if i.has_udf() {
-        println!("UDF:           sim ({})", i.udf_markers.join(", "));
+    if let Some(u) = iso.udf_info() {
+        let rev = u
+            .revision_string()
+            .map_or(String::new(), |r| format!(" {r}"));
+        outln!(
+            "UDF:           sim{rev} (rótulo {:?}, {} partição(ões))",
+            u.volume_id,
+            u.partition_count
+        );
+    } else if let Some(why) = iso.udf_error() {
+        outln!("UDF:           presente, mas não pôde ser lido ({why})");
     } else {
-        println!("UDF:           não");
+        outln!("UDF:           não");
     }
+    outln!(
+        "Nomes:         {}",
+        match iso.namespace() {
+            Namespace::Udf => "UDF",
+            Namespace::Joliet => "Joliet",
+            Namespace::Primary => "ISO9660",
+        }
+    );
     Ok(())
 }
 
@@ -181,7 +212,7 @@ fn print_entry(path: &str, e: &Entry, long: bool) {
                 s[..19].to_string()
             },
         );
-        println!(
+        outln!(
             "{} {:>12} {date} {shown}",
             if e.is_dir { 'd' } else { '-' },
             if e.is_dir {
@@ -191,7 +222,7 @@ fn print_entry(path: &str, e: &Entry, long: bool) {
             }
         );
     } else {
-        println!("{shown}");
+        outln!("{shown}");
     }
 }
 
@@ -264,6 +295,9 @@ fn extract(iso_path: &Path, target: &str, out: &Path, verbose: bool, names: Ns) 
         for (dest, e) in work {
             if e.is_dir {
                 fs::create_dir_all(&dest)?;
+            } else if e.is_symlink {
+                eprintln!("aviso: link simbólico ignorado: {}", dest.display());
+                skipped += 1;
             } else {
                 bytes += write_file(&mut iso, &e, &dest, verbose)?;
                 files += 1;
