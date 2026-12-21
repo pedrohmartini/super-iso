@@ -455,7 +455,8 @@ impl Plan {
         });
         // Arquivos de uma ISO editada que apontam para os mesmos trechos (hard links)
         // continuam compartilhando os dados.
-        let mut seen: HashMap<(&std::path::Path, &[(u64, u64)]), usize> = HashMap::new();
+        type Key<'a> = (&'a std::path::Path, &'a [(u64, u64)]);
+        let mut seen: HashMap<Key<'_>, usize> = HashMap::new();
         let mut aliases = Vec::new();
         for (i, f) in files.iter().enumerate() {
             if let Source::Image { path, ranges } = &f.source {
