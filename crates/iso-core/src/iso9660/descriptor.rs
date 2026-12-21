@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use super::FIRST_DESCRIPTOR_SECTOR;
 use crate::bytes::{le_u16, le_u32, read_sector};
 use crate::datetime::DateTime;

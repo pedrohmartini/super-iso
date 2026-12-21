@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Leitor UDF (ECMA-167 / OSTA UDF 1.02 a 2.01) para imagens de 2048 bytes/bloco.
 //!
 //! Cobre o que as ISOs do Windows e o "UDF bridge" usam: partições físicas

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! File Entry / Extended File Entry e descritores de alocação.
 
 use super::Parts;

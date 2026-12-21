@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use std::io;
 
 /// Erros do `iso-core`. O parser trata toda ISO como entrada não confiável:

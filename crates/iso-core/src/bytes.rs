@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Auxiliares de leitura de campos little-endian sem risco de pânico.
 
 use std::io::{self, Read, Seek, SeekFrom};

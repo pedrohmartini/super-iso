@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Leitor ISO9660 / Joliet.
 
 mod descriptor;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use super::descriptor::{VolumeInfo, read_descriptors};
 use super::directory::{Entry, Extent, NameEncoding, parse_directory};
 use crate::error::{Error, Result, corrupt};

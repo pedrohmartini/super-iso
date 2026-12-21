@@ -50,3 +50,9 @@ cargo test
 Toda imagem é entrada **não confiável**: o código de leitura não pode entrar em
 pânico (nada de `unwrap()`, indexação sem verificação ou alocações sem limite).
 Dados inválidos viram `Error::Corrupt`.
+
+## Licença
+
+O projeto é distribuído sob a **GPL-3.0-or-later**. Ao contribuir, você concorda
+que sua contribuição seja licenciada da mesma forma. Dependências devem ser
+compatíveis com a GPLv3 (MIT, Apache-2.0, BSD, LGPL etc.).

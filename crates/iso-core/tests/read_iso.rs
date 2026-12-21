@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #![allow(clippy::unwrap_used)]
 //! Testes de integração: geram ISOs reais com `genisoimage`/`xorriso` e as leem de volta.
 //! Se a ferramenta não estiver instalada, o teste é ignorado (com aviso).

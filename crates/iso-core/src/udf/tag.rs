@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Descriptor Tag (ECMA-167 3/7.2) e estruturas de endereçamento comuns.
 
 use crate::bytes::{le_u16, le_u32};

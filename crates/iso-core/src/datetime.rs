@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use std::fmt;
 
 /// Data/hora de uma ISO9660, sem dependências externas.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #![allow(clippy::unwrap_used)]
 //! Testes de leitura UDF com imagens "UDF bridge" geradas pelo `genisoimage -udf`.
 

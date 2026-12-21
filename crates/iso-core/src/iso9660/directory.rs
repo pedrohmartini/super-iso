@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::bytes::le_u32;
 use crate::datetime::DateTime;
 use crate::error::{Result, corrupt};

@@ -52,4 +52,4 @@ Veja [CONTRIBUTING.md](CONTRIBUTING.md) (padrão de commits e verificações).
 
 ## Licença
 
-[MIT](LICENSE)
+[GPL-3.0-or-later](LICENSE): software livre; quem distribuir versões modificadas deve manter a mesma licença e disponibilizar o código.

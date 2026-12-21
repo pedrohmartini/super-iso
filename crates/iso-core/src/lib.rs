@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! `iso-core`: leitura de imagens ISO9660 (+ Joliet) e UDF, com detecção de El Torito.
 //!
 //! O parser trata a imagem como entrada **não confiável**: nenhum caminho de
