@@ -7,8 +7,11 @@ nova, **PATCH** para correção. A versão fica no `Cargo.toml`; cada release ga
 ## [Não lançado]
 
 - Comando `edit`: adiciona, remove, move e substitui arquivos de uma ISO existente
-  (ISO9660/Joliet), mantendo o boot BIOS/UEFI e o MBR/GPT híbrido. Recusa ISOs com UDF ou
-  Rock Ridge (`--drop-rock-ridge` aceita perder o Rock Ridge).
+  (ISO9660/Joliet/Rock Ridge), mantendo o boot BIOS/UEFI e o MBR/GPT híbrido. Recusa ISOs
+  com UDF.
+- Rock Ridge: leitura (nomes longos, permissões, dono, links simbólicos, diretórios
+  movidos) e gravação, inclusive com `superiso build --rock-ridge` a partir de uma pasta.
+- `ls -l` mostra permissões e destino dos links; `--names rockridge`.
 - `cat` não mostra mais "Broken pipe" ao ser usado com `| head`.
 
 ## [0.1.0] — 2026-12-20

@@ -20,12 +20,12 @@ ISO original no lugar**: as edições acontecem numa árvore virtual e o resulta
 | UDF 2.50+ (partição de metadados) e VAT | ⬜ (erro claro ao encontrar) |
 | **Criar ISO** (`build`): ISO9660 + Joliet + El Torito BIOS/UEFI, arquivos > 4 GiB | ✅ |
 | Gravação atômica com verificação (arquivo temporário → conferência → `rename`) | ✅ |
-| Rock Ridge (leitura e gravação) | ⬜ |
+| **Rock Ridge** (leitura e gravação: nomes longos, permissões, dono, links simbólicos) | ✅ |
 | Gravar UDF ("UDF bridge" das ISOs do Windows) | ⬜ |
 | Gerar MBR/GPT híbrido (hoje só aceita `--system-area` pronto) | ⬜ |
 | **Editar ISO existente** (`edit`: adicionar, remover, mover) em ISO9660/Joliet | ✅ |
 | Preservar boot BIOS/UEFI e MBR/GPT híbrido ao editar | ✅ |
-| Editar ISOs com Rock Ridge (Debian, Ubuntu, pfSense) sem perder nomes e permissões | ⬜ (recusa por padrão) |
+| Editar ISOs com Rock Ridge (Debian, Ubuntu, pfSense) sem perder nomes e permissões | ✅ |
 | Editar ISOs com UDF (Windows) | ⬜ (recusa) |
 | Interface gráfica (GTK4 no Linux, Slint no Windows) | ⬜ |
 
@@ -58,9 +58,12 @@ como a EFI das ISOs do Ubuntu) são copiadas, a "boot info table" do isolinux e 
 GRUB2 são atualizadas, e as partições do MBR/GPT híbrido (inclusive o GPT de reserva) são
 ajustadas ao novo layout, para a ISO continuar funcionando gravada num pendrive.
 
-**Limites atuais:** ISOs com **UDF** (Windows) e com **Rock Ridge** (Linux/BSD) são
-recusadas, porque regravá-las sem essas estruturas as deixaria inutilizáveis. Para Rock
-Ridge existe `--drop-rock-ridge`, que aceita perder nomes longos, permissões e links.
+O **Rock Ridge** (nomes longos, permissões, dono e links simbólicos das ISOs de Linux e BSD)
+também é preservado, inclusive nos arquivos novos, que ganham as permissões padrão
+(0644/0755). `--drop-rock-ridge` descarta o Rock Ridge de propósito.
+
+**Limite atual:** ISOs com **UDF** (as do Windows) são recusadas, porque regravá-las sem o
+UDF as deixaria inutilizáveis. A escrita de UDF é o próximo passo.
 
 ## Compilar
 

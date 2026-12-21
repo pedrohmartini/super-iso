@@ -22,12 +22,15 @@ struct Cli {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Ns {
-    /// UDF se existir, senão Joliet, senão ISO9660 puro
+    /// UDF se existir, senão Rock Ridge, senão Joliet, senão ISO9660 puro
     Auto,
     /// ISO9660 puro (nomes 8.3)
     Primary,
     /// Joliet (nomes longos/Unicode)
     Joliet,
+    /// Rock Ridge (nomes longos, permissões e links das ISOs de Linux)
+    #[value(name = "rockridge")]
+    RockRidge,
     /// UDF (ISOs do Windows)
     Udf,
 }
@@ -57,6 +60,9 @@ enum Command {
         /// Não gera a árvore Joliet (nomes longos para o Windows)
         #[arg(long)]
         no_joliet: bool,
+        /// Grava Rock Ridge: nomes longos, permissões, dono e links simbólicos (ISOs de Linux)
+        #[arg(long)]
+        rock_ridge: bool,
         /// Nível de nomes ISO9660 (o 3 permite arquivos acima de 4 GiB)
         #[arg(long, value_enum, default_value = "3")]
         level: Level,
@@ -113,7 +119,7 @@ enum Command {
         /// Novo rótulo do volume
         #[arg(long)]
         label: Option<String>,
-        /// Aceita ISOs com Rock Ridge perdendo nomes longos, permissões e links
+        /// Em ISOs com Rock Ridge, descarta nomes longos, permissões e links (padrão: preserva)
         #[arg(long)]
         drop_rock_ridge: bool,
         /// Só mostra o que seria feito
@@ -198,6 +204,7 @@ fn run() -> Result<()> {
             output,
             volume_id,
             no_joliet,
+            rock_ridge,
             level,
             boot_bios,
             boot_efi,
@@ -212,6 +219,7 @@ fn run() -> Result<()> {
             output,
             volume_id,
             no_joliet,
+            rock_ridge,
             level,
             boot_bios,
             boot_efi,
@@ -280,6 +288,7 @@ fn open(path: &Path, names: Ns) -> Result<Iso<BufReader<File>>> {
         Ns::Auto => {}
         Ns::Primary => iso.set_namespace(Namespace::Primary)?,
         Ns::Joliet => iso.set_namespace(Namespace::Joliet)?,
+        Ns::RockRidge => iso.set_namespace(Namespace::RockRidge)?,
         Ns::Udf => iso.set_namespace(Namespace::Udf)?,
     }
     Ok(iso)
@@ -353,6 +362,7 @@ fn info(path: &Path) -> Result<()> {
         match iso.namespace() {
             Namespace::Udf => "UDF",
             Namespace::Joliet => "Joliet",
+            Namespace::RockRidge => "Rock Ridge",
             Namespace::Primary => "ISO9660",
         }
     );
@@ -364,6 +374,7 @@ struct BuildArgs {
     output: PathBuf,
     volume_id: String,
     no_joliet: bool,
+    rock_ridge: bool,
     level: Level,
     boot_bios: Option<String>,
     boot_efi: Option<String>,
@@ -412,6 +423,7 @@ fn build(a: &BuildArgs) -> Result<()> {
     let mut builder = IsoBuilder::new(BuildOptions {
         volume_id: a.volume_id.clone(),
         joliet: !a.no_joliet,
+        rock_ridge: a.rock_ridge,
         level: match a.level {
             Level::L1 => IsoLevel::L1,
             Level::L2 => IsoLevel::L2,
@@ -740,9 +752,25 @@ fn print_entry(path: &str, e: &Entry, long: bool) {
                 s[..19].to_string()
             },
         );
+        let kind = if e.is_dir {
+            'd'
+        } else if e.is_symlink {
+            'l'
+        } else {
+            '-'
+        };
+        let perms = e
+            .posix
+            .as_ref()
+            .and_then(|p| p.mode)
+            .map_or_else(|| "    ".to_string(), |m| format!("{:04o}", m & 0o7777));
+        let link = e
+            .posix
+            .as_ref()
+            .and_then(|p| p.symlink.as_deref())
+            .map_or_else(String::new, |t| format!(" -> {t}"));
         outln!(
-            "{} {:>12} {date} {shown}",
-            if e.is_dir { 'd' } else { '-' },
+            "{kind}{perms} {:>12} {date} {shown}{link}",
             if e.is_dir {
                 String::new()
             } else {
