@@ -111,8 +111,8 @@ fn volume_ident(s: &str) -> String {
         .collect()
 }
 
-fn dir_record(extent: u32, len: u32, date: [u8; 7], flags: u8, ident: &[u8]) -> Vec<u8> {
-    let l = record_len(ident.len());
+fn dir_record(extent: u32, len: u32, date: [u8; 7], flags: u8, ident: &[u8], su: &[u8]) -> Vec<u8> {
+    let l = record_len(ident.len()) + su.len();
     let mut r = vec![0u8; l];
     r[0] = l as u8;
     both32(&mut r, 2, extent);
@@ -122,6 +122,8 @@ fn dir_record(extent: u32, len: u32, date: [u8; 7], flags: u8, ident: &[u8]) -> 
     both16(&mut r, 28, 1);
     r[32] = ident.len() as u8;
     r[33..33 + ident.len()].copy_from_slice(ident);
+    let at = record_len(ident.len());
+    r[at..at + su.len()].copy_from_slice(su);
     r
 }
 
@@ -164,6 +166,7 @@ fn volume_descriptor(plan: &Plan, ns: &NsPlan) -> Vec<u8> {
         plan.dirs[0].mtime.to_record(),
         2,
         &[0],
+        &[],
     );
     d[156..156 + root.len()].copy_from_slice(&root);
     text(&mut d, 190, 128, "");
@@ -247,6 +250,7 @@ fn directory_bytes(plan: &Plan, ns: &NsPlan, dir: usize) -> Vec<u8> {
         plan.dirs[dir].mtime.to_record(),
         2,
         &[0],
+        &ns.dot_su[dir].bytes(plan.ce_lba),
     ));
     push(&dir_record(
         ns.dir_lba[parent],
@@ -254,6 +258,7 @@ fn directory_bytes(plan: &Plan, ns: &NsPlan, dir: usize) -> Vec<u8> {
         plan.dirs[parent].mtime.to_record(),
         2,
         &[1],
+        &ns.dotdot_su[dir].bytes(plan.ce_lba),
     ));
     for e in &ns.entries[dir] {
         match e.child {
@@ -264,6 +269,7 @@ fn directory_bytes(plan: &Plan, ns: &NsPlan, dir: usize) -> Vec<u8> {
                     plan.dirs[c].mtime.to_record(),
                     2,
                     &e.ident,
+                    &e.su.bytes(plan.ce_lba),
                 ));
             }
             Child::File(f) => {
@@ -275,7 +281,14 @@ fn directory_bytes(plan: &Plan, ns: &NsPlan, dir: usize) -> Vec<u8> {
                     let len = (file.size - start).min(MAX_EXTENT) as u32;
                     let lba = file.lba + (k * (MAX_EXTENT / SECTOR)) as u32;
                     let flags = if k + 1 < count { 0x80 } else { 0 };
-                    push(&dir_record(lba, len, date, flags, &e.ident));
+                    push(&dir_record(
+                        lba,
+                        len,
+                        date,
+                        flags,
+                        &e.ident,
+                        &e.su.bytes(plan.ce_lba),
+                    ));
                 }
             }
         }
@@ -509,6 +522,9 @@ pub(crate) fn write_image<W: Write>(
             out.put(&directory_bytes(plan, ns, d))?;
         }
     }
+    out.expect_sector(plan.ce_lba, "continuações Rock Ridge")?;
+    out.put(&plan.ce_data)?;
+    out.pad_to_sector()?;
     if let Some(lba) = plan.catalog_lba {
         out.expect_sector(lba, "catálogo de boot")?;
         out.put(&boot_catalog(plan))?;

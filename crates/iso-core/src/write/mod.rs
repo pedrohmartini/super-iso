@@ -9,10 +9,11 @@
 mod emit;
 mod layout;
 mod names;
+mod rockridge;
 mod tree;
 mod verify;
 
-pub use tree::{HOLE, Source};
+pub use tree::{Attrs, HOLE, Source};
 
 use crate::boot::Platform;
 use crate::datetime::DateTime;
@@ -21,6 +22,7 @@ use layout::Plan;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tree::{DirNode, FileNode, Node};
 
 /// Nível de nomes do ISO9660.
@@ -51,6 +53,8 @@ pub struct BuildOptions {
     /// Bytes gravados depois dos dados (preenchimento e GPT de reserva de ISOs híbridas).
     /// O tamanho da imagem é arredondado para setores de 2048.
     pub trailing: Vec<u8>,
+    /// Grava Rock Ridge (nomes longos, permissões, links simbólicos) na árvore ISO9660.
+    pub rock_ridge: bool,
 }
 
 impl Default for BuildOptions {
@@ -66,6 +70,7 @@ impl Default for BuildOptions {
             timestamp: None,
             system_area: None,
             trailing: Vec::new(),
+            rock_ridge: false,
         }
     }
 }
@@ -158,15 +163,56 @@ impl IsoBuilder {
                 source,
                 size,
                 mtime,
+                attrs: Attrs::default(),
             },
         )
+    }
+
+    /// Adiciona um link simbólico (precisa de `rock_ridge`; sem ele o link vira um arquivo vazio).
+    pub fn add_symlink(&mut self, path: &str, target: &str) -> Result<()> {
+        self.root.add_file(
+            path,
+            FileNode {
+                source: Source::Memory(Arc::from(&[][..])),
+                size: 0,
+                mtime: None,
+                attrs: Attrs {
+                    symlink: Some(target.to_string()),
+                    ..Attrs::default()
+                },
+            },
+        )
+    }
+
+    /// Define as permissões, o dono etc. de um arquivo ou diretório já existente na árvore.
+    pub fn set_attrs(&mut self, path: &str, attrs: Attrs) -> Result<()> {
+        let comps: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
+        let Some((last, parents)) = comps.split_last() else {
+            self.root.attrs = attrs;
+            return Ok(());
+        };
+        let mut cur = &mut self.root;
+        for c in parents {
+            cur = match cur.children.get_mut(*c) {
+                Some(Node::Dir(d)) => d,
+                _ => return Err(Error::NotFound(path.to_string())),
+            };
+        }
+        match cur.children.get_mut(*last) {
+            Some(n) => {
+                *n.attrs_mut() = attrs;
+                Ok(())
+            }
+            None => Err(Error::NotFound(path.to_string())),
+        }
     }
 
     /// Copia uma pasta do disco para `dest` na imagem (`""` = raiz).
     /// Devolve avisos sobre o que foi ignorado (links simbólicos etc.).
     pub fn add_dir_from_disk(&mut self, disk: &Path, dest: &str) -> Result<Vec<String>> {
         let mut warnings = Vec::new();
-        self.root.add_from_disk(disk, dest, &mut warnings)?;
+        let rr = self.options.rock_ridge;
+        self.root.add_from_disk(disk, dest, &mut warnings, rr)?;
         Ok(warnings)
     }
 
@@ -186,6 +232,7 @@ impl IsoBuilder {
         source: Source,
         size: u64,
         mtime: Option<DateTime>,
+        attrs: Attrs,
     ) -> Result<()> {
         self.root.add_file(
             path,
@@ -193,6 +240,7 @@ impl IsoBuilder {
                 source,
                 size,
                 mtime,
+                attrs,
             },
         )
     }
@@ -209,6 +257,7 @@ impl IsoBuilder {
             source,
             size,
             mtime: None,
+            attrs: Attrs::default(),
         });
         format!("{HIDDEN_PREFIX}{}", self.hidden.len() - 1)
     }

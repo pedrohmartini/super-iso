@@ -4,7 +4,8 @@
 //! por ferramentas independentes (`isovfy`, `isoinfo`, `xorriso`).
 
 use iso_core::{
-    BootImage, BuildOptions, DateTime, Iso, IsoBuilder, IsoLevel, Namespace, Platform, Source,
+    Attrs, BootImage, BuildOptions, DateTime, Iso, IsoBuilder, IsoLevel, Namespace, Platform,
+    Source,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -428,4 +429,124 @@ fn empty_image_is_valid() {
     let b = IsoBuilder::new(opts());
     let mut iso = Iso::open(Cursor::new(to_bytes(&b))).unwrap();
     assert!(read_all(&mut iso).is_empty());
+}
+
+#[test]
+fn rock_ridge_names_modes_and_symlinks() {
+    let long = "x".repeat(200);
+    let target = format!("/a/{}/c", "b".repeat(150));
+    let mut b = IsoBuilder::new(BuildOptions {
+        rock_ridge: true,
+        ..opts()
+    });
+    b.add_file(&long, Source::memory(b"dados".to_vec()))
+        .unwrap();
+    b.add_file("dir/script.sh", Source::memory(b"#!/bin/sh\n".to_vec()))
+        .unwrap();
+    b.set_attrs(
+        "dir/script.sh",
+        Attrs {
+            mode: Some(0o750),
+            uid: 1234,
+            gid: 56,
+            ..Attrs::default()
+        },
+    )
+    .unwrap();
+    b.add_symlink("dir/curto", "script.sh").unwrap();
+    b.add_symlink("longo", &target).unwrap();
+    b.add_symlink("pai", "../fora/./x").unwrap();
+    let mut buf = Vec::new();
+    b.write(&mut buf, &mut |_, _| true).unwrap();
+
+    let mut iso = Iso::open(Cursor::new(buf.clone())).unwrap();
+    assert_eq!(iso.namespace(), Namespace::RockRidge);
+    let e = iso.lookup(&long).unwrap();
+    assert_eq!(e.size, 5);
+    let s = iso.lookup("dir/script.sh").unwrap().posix.unwrap();
+    assert_eq!(s.mode, Some(0o100_750));
+    assert_eq!((s.uid, s.gid), (Some(1234), Some(56)));
+    for (path, want) in [
+        ("dir/curto", "script.sh"),
+        ("longo", target.as_str()),
+        ("pai", "../fora/./x"),
+    ] {
+        let e = iso.lookup(path).unwrap();
+        assert!(e.is_symlink, "{path}");
+        assert_eq!(e.posix.unwrap().symlink.as_deref(), Some(want), "{path}");
+    }
+
+    // Ferramentas independentes leem a mesma coisa.
+    if have("xorriso") && have("isoinfo") {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rr.iso");
+        fs::write(&path, &buf).unwrap();
+        let out = Command::new("isoinfo")
+            .args(["-R", "-l", "-i"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(&long), "{text}");
+        assert!(text.contains("script.sh"), "{text}");
+        assert!(text.contains(&format!("longo -> {target}")), "{text}");
+        let out = Command::new("xorriso")
+            .args(["-indev"])
+            .arg(&path)
+            .args(["-lsl", "/dir"])
+            .output()
+            .unwrap();
+        // O xorriso manda o resultado para a saída de erro quando não é um terminal.
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.contains("-rwxr-x---"), "{text}");
+        assert!(text.contains("1234"), "{text}");
+        assert!(text.contains("'curto' -> 'script.sh'"), "{text}");
+    }
+    if have("isovfy") {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rr.iso");
+        fs::write(&path, &buf).unwrap();
+        let out = Command::new("isovfy").arg(&path).output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("No errors found"));
+    }
+}
+
+#[test]
+fn reads_rock_ridge_made_by_genisoimage() {
+    if !have("genisoimage") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("t");
+    fs::create_dir_all(tree.join("sub")).unwrap();
+    fs::write(tree.join("Arquivo Com Nome Longo.txt"), "oi").unwrap();
+    fs::write(tree.join("sub/exec"), "x").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        fs::set_permissions(tree.join("sub/exec"), fs::Permissions::from_mode(0o751)).unwrap();
+        symlink("sub/exec", tree.join("atalho")).unwrap();
+    }
+    let path = dir.path().join("g.iso");
+    let st = Command::new("genisoimage")
+        .args(["-R", "-quiet", "-o"])
+        .arg(&path)
+        .arg(&tree)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let mut iso = Iso::open(std::io::BufReader::new(fs::File::open(&path).unwrap())).unwrap();
+    assert_eq!(iso.namespace(), Namespace::RockRidge);
+    assert!(iso.lookup("Arquivo Com Nome Longo.txt").is_ok());
+    #[cfg(unix)]
+    {
+        let p = iso.lookup("sub/exec").unwrap().posix.unwrap();
+        assert_eq!(p.mode.map(|m| m & 0o7777), Some(0o751));
+        let l = iso.lookup("atalho").unwrap();
+        assert_eq!(l.posix.unwrap().symlink.as_deref(), Some("sub/exec"));
+    }
 }

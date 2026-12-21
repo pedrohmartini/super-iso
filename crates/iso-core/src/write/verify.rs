@@ -2,9 +2,10 @@
 //! Verificação da imagem gravada: reabre com o leitor e compara com o plano.
 
 use super::layout::{Child, NsKind, NsPlan, Plan, SECTOR};
+use super::rockridge;
 use crate::error::{Error, Result};
 use crate::iso9660::{Iso, Namespace};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
@@ -76,6 +77,10 @@ pub(crate) fn verify_image(plan: &Plan, path: &Path) -> Result<()> {
         }
     }
 
+    if plan.options.rock_ridge {
+        verify_rock_ridge(plan, &mut iso)?;
+    }
+
     if !plan.boot.is_empty() {
         let boot = iso.boot_info()?;
         let Some(c) = boot.el_torito else {
@@ -92,6 +97,65 @@ pub(crate) fn verify_image(plan: &Plan, path: &Path) -> Result<()> {
                 return fail("entrada de boot El Torito diferente do planejado");
             }
         }
+    }
+    Ok(())
+}
+
+/// Confere a árvore Rock Ridge: nomes longos, tamanhos, permissões e destinos de links.
+fn verify_rock_ridge(plan: &Plan, iso: &mut Iso<BufReader<File>>) -> Result<()> {
+    iso.set_namespace(Namespace::RockRidge)
+        .map_err(|e| Error::VerifyFailed(format!("Rock Ridge não foi reconhecido: {e}")))?;
+    // caminho -> (é diretório, tamanho, modo, destino do link)
+    type Info = (bool, u64, u32, Option<String>);
+    let mut want: BTreeMap<String, Info> = BTreeMap::new();
+    let mut stack = vec![(0usize, String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        for (name, child) in &plan.dirs[dir].children {
+            let path = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            match *child {
+                Child::Dir(c) => {
+                    let d = &plan.dirs[c];
+                    let subdirs = d
+                        .children
+                        .iter()
+                        .filter(|(_, k)| matches!(k, Child::Dir(_)))
+                        .count() as u32;
+                    let p = rockridge::resolve(&d.attrs, true, subdirs, d.mtime);
+                    want.insert(
+                        path.clone(),
+                        (true, u64::from(plan.primary.dir_size[c]), p.mode, None),
+                    );
+                    stack.push((c, path));
+                }
+                Child::File(f) => {
+                    let file = &plan.files[f];
+                    let p = rockridge::resolve(&file.attrs, false, 0, file.mtime);
+                    want.insert(path, (false, file.size, p.mode, p.symlink));
+                }
+            }
+        }
+    }
+    let mut got: BTreeMap<String, Info> = BTreeMap::new();
+    let root = iso.root();
+    iso.walk(&root, &mut |p, e| {
+        let (mode, link) = e
+            .posix
+            .as_ref()
+            .map_or((0, None), |x| (x.mode.unwrap_or(0), x.symlink.clone()));
+        got.insert(p.to_string(), (e.is_dir, e.size, mode, link));
+        Ok(true)
+    })
+    .map_err(|e| Error::VerifyFailed(format!("Rock Ridge: falha ao percorrer a árvore: {e}")))?;
+    if got != want {
+        let diff = want
+            .iter()
+            .find(|(k, v)| got.get(*k) != Some(v))
+            .map(|(k, v)| format!("{k}: esperado {v:?}, lido {:?}", got.get(k)));
+        return fail(format!("árvore Rock Ridge diferente ({diff:?})"));
     }
     Ok(())
 }

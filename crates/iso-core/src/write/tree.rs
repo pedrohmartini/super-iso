@@ -47,17 +47,42 @@ impl Source {
     }
 }
 
+/// Atributos POSIX gravados com Rock Ridge (permissões, dono, link simbólico).
+#[derive(Debug, Clone, Default)]
+pub struct Attrs {
+    /// Permissões (e opcionalmente o tipo); `None` usa 0644 para arquivos e 0755 para pastas.
+    pub mode: Option<u32>,
+    pub nlink: Option<u32>,
+    pub uid: u32,
+    pub gid: u32,
+    pub atime: Option<DateTime>,
+    pub ctime: Option<DateTime>,
+    /// Destino, se o nó for um link simbólico.
+    pub symlink: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct FileNode {
     pub source: Source,
     pub size: u64,
     pub mtime: Option<DateTime>,
+    pub attrs: Attrs,
 }
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DirNode {
     pub children: BTreeMap<String, Node>,
     pub mtime: Option<DateTime>,
+    pub attrs: Attrs,
+}
+
+impl Node {
+    pub(crate) fn attrs_mut(&mut self) -> &mut Attrs {
+        match self {
+            Node::Dir(d) => &mut d.attrs,
+            Node::File(f) => &mut f.attrs,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -181,13 +206,14 @@ impl DirNode {
         disk: &Path,
         dest: &str,
         warnings: &mut Vec<String>,
+        rock_ridge: bool,
     ) -> Result<()> {
         let comps = components(dest)?;
         let target = self.make_dirs(&comps)?;
         if let Ok(m) = fs::metadata(disk).and_then(|m| m.modified()) {
             target.mtime.get_or_insert(DateTime::from_system_time(m));
         }
-        import_dir(target, disk, warnings, 0)
+        import_dir(target, disk, warnings, rock_ridge, 0)
     }
 }
 
@@ -195,6 +221,7 @@ fn import_dir(
     dir: &mut DirNode,
     disk: &Path,
     warnings: &mut Vec<String>,
+    rock_ridge: bool,
     depth: usize,
 ) -> Result<()> {
     if depth > 256 {
@@ -216,12 +243,18 @@ fn import_dir(
         check_name(&name)?;
         let meta = fs::symlink_metadata(&path)?;
         let mtime = meta.modified().ok().map(DateTime::from_system_time);
+        let attrs = if rock_ridge {
+            disk_attrs(&meta)
+        } else {
+            Attrs::default()
+        };
         if meta.is_dir() {
             let mut sub = DirNode {
                 mtime,
+                attrs,
                 ..DirNode::default()
             };
-            import_dir(&mut sub, &path, warnings, depth + 1)?;
+            import_dir(&mut sub, &path, warnings, rock_ridge, depth + 1)?;
             dir.children.insert(name, Node::Dir(sub));
         } else if meta.is_file() {
             dir.children.insert(
@@ -230,6 +263,27 @@ fn import_dir(
                     source: Source::Path(path),
                     size: meta.len(),
                     mtime,
+                    attrs,
+                }),
+            );
+        } else if rock_ridge && meta.file_type().is_symlink() {
+            let target = fs::read_link(&path)?;
+            let Some(target) = target.to_str() else {
+                return Err(Error::InvalidName(format!(
+                    "{}: destino do link não é UTF-8",
+                    path.display()
+                )));
+            };
+            dir.children.insert(
+                name,
+                Node::File(FileNode {
+                    source: Source::Memory(Arc::from(&[][..])),
+                    size: 0,
+                    mtime,
+                    attrs: Attrs {
+                        symlink: Some(target.to_string()),
+                        ..attrs
+                    },
                 }),
             );
         } else {
@@ -240,4 +294,26 @@ fn import_dir(
         }
     }
     Ok(())
+}
+
+/// Permissões e dono do arquivo no disco (só em Unix).
+fn disk_attrs(meta: &fs::Metadata) -> Attrs {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Attrs {
+            mode: Some(meta.mode() & 0o7777),
+            nlink: None,
+            uid: meta.uid(),
+            gid: meta.gid(),
+            atime: Some(DateTime::from_unix(meta.atime())),
+            ctime: Some(DateTime::from_unix(meta.ctime())),
+            symlink: None,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Attrs::default()
+    }
 }

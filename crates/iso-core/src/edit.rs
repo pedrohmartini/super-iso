@@ -10,8 +10,9 @@
 use crate::boot::remap::{AREA_LEN, Mapping, remap};
 use crate::boot::{BootMedia, Platform};
 use crate::error::{Error, Result};
+use crate::iso9660::PosixInfo;
 use crate::iso9660::{Iso, Namespace};
-use crate::write::{BootImage, BuildOptions, HOLE, IsoBuilder, IsoLevel, Layout, Source};
+use crate::write::{Attrs, BootImage, BuildOptions, HOLE, IsoBuilder, IsoLevel, Layout, Source};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -23,8 +24,8 @@ const MAX_TRAILING: u64 = 64 * 1024 * 1024;
 /// Como abrir a imagem para edição.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EditOptions {
-    /// Aceita editar uma ISO com Rock Ridge **descartando** nomes longos, permissões e
-    /// links simbólicos (a imagem gravada terá só ISO9660 + Joliet).
+    /// Em ISOs com Rock Ridge, **descarta** nomes longos, permissões e links simbólicos
+    /// (a imagem gravada terá só ISO9660 + Joliet). Sem isto, o Rock Ridge é preservado.
     pub drop_rock_ridge: bool,
 }
 
@@ -74,22 +75,17 @@ impl IsoEditor {
             ));
         }
         let mut warnings = Vec::new();
-        if iso.has_rock_ridge() {
-            if !opts.drop_rock_ridge {
-                return Err(Error::Unsupported(
-                    "esta imagem usa Rock Ridge (ISOs de Linux/BSD); regravar sem ele perde nomes \
-                     longos, permissões e links simbólicos. A preservação ainda não existe; use \
-                     --drop-rock-ridge para aceitar essa perda"
-                        .into(),
-                ));
-            }
+        let keep_rr = iso.has_rock_ridge() && !opts.drop_rock_ridge;
+        if iso.has_rock_ridge() && opts.drop_rock_ridge {
             warnings.push(
                 "Rock Ridge descartado: nomes longos, permissões e links simbólicos não foram mantidos"
                     .into(),
             );
         }
 
-        let ns = if iso.has_joliet() {
+        let ns = if keep_rr {
+            Namespace::RockRidge
+        } else if iso.has_joliet() {
             Namespace::Joliet
         } else {
             Namespace::Primary
@@ -107,6 +103,7 @@ impl IsoEditor {
             timestamp: None,
             system_area: None,
             trailing: Vec::new(),
+            rock_ridge: keep_rr,
         };
         let mut builder = IsoBuilder::new(options);
 
@@ -118,9 +115,36 @@ impl IsoEditor {
             entries.push((p.to_string(), e.clone()));
             Ok(true)
         })?;
+        // `.rr_moved` (diretórios movidos por profundidade) fica vazio depois de resolvidos
+        // os links `CL`: não precisa ser mantido.
+        let moved_dirs: Vec<String> = entries
+            .iter()
+            .filter(|(p, e)| {
+                keep_rr
+                    && e.is_dir
+                    && (p == "rr_moved" || p == ".rr_moved")
+                    && !entries.iter().any(|(q, _)| q.starts_with(&format!("{p}/")))
+            })
+            .map(|(p, _)| p.clone())
+            .collect();
         for (p, e) in &entries {
+            if moved_dirs.contains(p) {
+                continue;
+            }
+            let attrs = e.posix.as_ref().map(attrs_from).unwrap_or_default();
             if e.is_symlink {
-                warnings.push(format!("link simbólico ignorado: {p}"));
+                match &attrs.symlink {
+                    Some(_) if keep_rr => {
+                        builder.add_existing(
+                            p,
+                            Source::Memory(Vec::new().into()),
+                            0,
+                            e.modified,
+                            attrs,
+                        )?;
+                    }
+                    _ => warnings.push(format!("link simbólico ignorado: {p}")),
+                }
                 continue;
             }
             for x in &e.extents {
@@ -131,6 +155,7 @@ impl IsoEditor {
             if e.is_dir {
                 builder.add_dir(p)?;
                 builder.set_dir_mtime(p, e.modified)?;
+                builder.set_attrs(p, attrs)?;
                 continue;
             }
             let ranges: Vec<(u64, u64)> = e
@@ -152,7 +177,7 @@ impl IsoEditor {
                     return Err(Error::Corrupt(format!("{p}: dados além do fim do arquivo")));
                 }
             }
-            builder.add_existing(p, Source::image(path, ranges), e.size, e.modified)?;
+            builder.add_existing(p, Source::image(path, ranges), e.size, e.modified, attrs)?;
         }
 
         // Boot.
@@ -429,4 +454,16 @@ fn boot_markers(raw: &mut File, lba: u32) -> Result<(bool, bool)> {
     let grub2 =
         u64::from_le_bytes(head[0x1b0..0x1b8].try_into().unwrap_or([0; 8])) == u64::from(lba) * 4;
     Ok((table, grub2))
+}
+
+fn attrs_from(p: &PosixInfo) -> Attrs {
+    Attrs {
+        mode: p.mode,
+        nlink: p.nlink,
+        uid: p.uid.unwrap_or(0),
+        gid: p.gid.unwrap_or(0),
+        atime: p.atime,
+        ctime: p.ctime,
+        symlink: p.symlink.clone(),
+    }
 }

@@ -213,6 +213,7 @@ fn entry_from(name: String, hidden: bool, fe: FileEntry, icb_sector: u32) -> Ent
         modified: fe.modified,
         is_symlink: fe.file_type == FILE_TYPE_SYMLINK,
         node: u64::from(icb_sector),
+        posix: None,
     }
 }
 

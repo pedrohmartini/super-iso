@@ -2,7 +2,8 @@
 //! Planejamento do layout: decide onde cada estrutura e cada arquivo vai ficar.
 
 use super::names;
-use super::tree::{DirNode, Node, Source};
+use super::rockridge::{self, Su};
+use super::tree::{Attrs, DirNode, Node, Source};
 use super::{BootImage, BuildOptions, IsoLevel};
 use crate::datetime::DateTime;
 use crate::error::{Error, Result};
@@ -23,6 +24,7 @@ pub(crate) enum Child {
 pub(crate) struct FlatDir {
     pub parent: usize,
     pub mtime: DateTime,
+    pub attrs: Attrs,
     pub children: Vec<(String, Child)>,
 }
 
@@ -31,6 +33,7 @@ pub(crate) struct FlatFile {
     pub source: Source,
     pub size: u64,
     pub mtime: DateTime,
+    pub attrs: Attrs,
     pub lba: u32,
     pub boot_info_table: bool,
     pub grub2_info: bool,
@@ -62,6 +65,8 @@ pub(crate) struct NsEntry {
     /// Nome como o leitor o mostrará (sem `;1` nem `.` final).
     pub display: String,
     pub child: Child,
+    /// Rock Ridge (só na árvore ISO9660, quando ligado).
+    pub su: Su,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -84,6 +89,9 @@ pub(crate) struct NsPlan {
     pub pt_size: u32,
     pub pt_l_lba: u32,
     pub pt_m_lba: u32,
+    /// Rock Ridge dos registros `.` e `..` de cada diretório.
+    pub dot_su: Vec<Su>,
+    pub dotdot_su: Vec<Su>,
 }
 
 pub(crate) struct BootEntryPlan {
@@ -105,6 +113,9 @@ pub(crate) struct Plan {
     pub svd_lba: Option<u32>,
     pub terminator_lba: u32,
     pub catalog_lba: Option<u32>,
+    /// Área de continuação do Rock Ridge (entradas que não couberam nos registros).
+    pub ce_lba: u32,
+    pub ce_data: Vec<u8>,
     /// Setor logo após o último dado de arquivo.
     pub data_end: u32,
     pub total_sectors: u32,
@@ -147,6 +158,7 @@ impl Flattener<'_> {
                     self.dirs.push(FlatDir {
                         parent: me,
                         mtime,
+                        attrs: d.attrs.clone(),
                         children: Vec::new(),
                     });
                     self.walk(d, idx, &path);
@@ -160,6 +172,7 @@ impl Flattener<'_> {
                         source: f.source.clone(),
                         size: f.size,
                         mtime,
+                        attrs: f.attrs.clone(),
                         lba: 0,
                         boot_info_table: false,
                         grub2_info: false,
@@ -192,13 +205,43 @@ pub(crate) fn place(pos: usize, len: usize) -> usize {
     }
 }
 
-fn build_ns(dirs: &[FlatDir], files: &[FlatFile], kind: NsKind, level: IsoLevel) -> Result<NsPlan> {
+fn build_ns(
+    dirs: &[FlatDir],
+    files: &[FlatFile],
+    kind: NsKind,
+    level: IsoLevel,
+    rr: bool,
+) -> Result<NsPlan> {
     let n = dirs.len();
     let mut entries: Vec<Vec<NsEntry>> = Vec::with_capacity(n);
     entries.resize_with(n, Vec::new);
     let mut dir_ident = vec![vec![0u8]; n];
+    let rr = rr && kind == NsKind::Primary;
+    let mut dot_su = vec![Su::default(); n];
+    let mut dotdot_su = vec![Su::default(); n];
+    let posix_of = |child: Child| match child {
+        Child::Dir(c) => {
+            let subdirs = dirs[c]
+                .children
+                .iter()
+                .filter(|(_, k)| matches!(k, Child::Dir(_)))
+                .count() as u32;
+            rockridge::resolve(&dirs[c].attrs, true, subdirs, dirs[c].mtime)
+        }
+        Child::File(f) => rockridge::resolve(&files[f].attrs, false, 0, files[f].mtime),
+    };
 
     for (i, d) in dirs.iter().enumerate() {
+        if rr {
+            dot_su[i] =
+                rockridge::su_for(None, &posix_of(Child::Dir(i)), i == 0, rockridge::budget(1));
+            dotdot_su[i] = rockridge::su_for(
+                None,
+                &posix_of(Child::Dir(d.parent)),
+                false,
+                rockridge::budget(1),
+            );
+        }
         let kids: Vec<(&str, bool)> = d
             .children
             .iter()
@@ -209,7 +252,7 @@ fn build_ns(dirs: &[FlatDir], files: &[FlatFile], kind: NsKind, level: IsoLevel)
             NsKind::Joliet => names::joliet_names(&kids),
         };
         let mut list: Vec<(Vec<u8>, NsEntry)> = Vec::with_capacity(kids.len());
-        for ((_, child), nm) in d.children.iter().zip(names) {
+        for ((tree_name, child), nm) in d.children.iter().zip(names) {
             let is_dir = matches!(child, Child::Dir(_));
             let (key, ident, display) = match kind {
                 NsKind::Primary => {
@@ -230,12 +273,24 @@ fn build_ns(dirs: &[FlatDir], files: &[FlatFile], kind: NsKind, level: IsoLevel)
                     (ident.clone(), ident, nm)
                 }
             };
+            let su = if rr {
+                let name = tree_name.as_str();
+                rockridge::su_for(
+                    Some(name),
+                    &posix_of(*child),
+                    false,
+                    rockridge::budget(ident.len()),
+                )
+            } else {
+                Su::default()
+            };
             list.push((
                 key,
                 NsEntry {
                     ident,
                     display,
                     child: *child,
+                    su,
                 },
             ));
         }
@@ -250,11 +305,15 @@ fn build_ns(dirs: &[FlatDir], files: &[FlatFile], kind: NsKind, level: IsoLevel)
 
     // Tamanho de cada diretório, simulando a disposição dos registros.
     let mut dir_size = Vec::with_capacity(n);
-    for list in &entries {
-        let mut pos = 2 * record_len(1);
+    for (dir_i, list) in entries.iter().enumerate() {
+        let mut pos = 0usize;
+        for su in [&dot_su[dir_i], &dotdot_su[dir_i]] {
+            let len = record_len(1) + su.len();
+            pos = place(pos, len) + len;
+        }
         for e in list {
             let (len, count) = match e.child {
-                Child::Dir(_) => (record_len(e.ident.len()), 1),
+                Child::Dir(_) => (record_len(e.ident.len()) + e.su.len(), 1),
                 Child::File(f) => {
                     let file = &files[f];
                     if file.size > u64::from(u32::MAX) && level != IsoLevel::L3 {
@@ -263,7 +322,7 @@ fn build_ns(dirs: &[FlatDir], files: &[FlatFile], kind: NsKind, level: IsoLevel)
                             file.path
                         )));
                     }
-                    (record_len(e.ident.len()), file.extent_count())
+                    (record_len(e.ident.len()) + e.su.len(), file.extent_count())
                 }
             };
             for _ in 0..count {
@@ -315,6 +374,8 @@ fn build_ns(dirs: &[FlatDir], files: &[FlatFile], kind: NsKind, level: IsoLevel)
         pt_size: pt_size as u32,
         pt_l_lba: 0,
         pt_m_lba: 0,
+        dot_su,
+        dotdot_su,
     })
 }
 
@@ -336,6 +397,7 @@ impl Plan {
         fl.dirs.push(FlatDir {
             parent: 0,
             mtime: root_time,
+            attrs: root.attrs.clone(),
             children: Vec::new(),
         });
         fl.walk(root, 0, "");
@@ -347,6 +409,7 @@ impl Plan {
                 source: h.source.clone(),
                 size: h.size,
                 mtime: now,
+                attrs: Attrs::default(),
                 lba: 0,
                 boot_info_table: false,
                 grub2_info: false,
@@ -414,10 +477,16 @@ impl Plan {
             })
             .collect();
 
-        let mut primary = build_ns(&dirs, &files, NsKind::Primary, options.level)?;
+        let mut primary = build_ns(
+            &dirs,
+            &files,
+            NsKind::Primary,
+            options.level,
+            options.rock_ridge,
+        )?;
         let mut joliet = options
             .joliet
-            .then(|| build_ns(&dirs, &files, NsKind::Joliet, options.level))
+            .then(|| build_ns(&dirs, &files, NsKind::Joliet, options.level, false))
             .transpose()?;
 
         // Alocação de setores, na mesma ordem em que serão gravados.
@@ -449,6 +518,11 @@ impl Plan {
                     .ok_or_else(too_large)?;
             }
         }
+        let ce_data = allocate_ce(&mut primary)?;
+        let ce_lba = cursor;
+        cursor = cursor
+            .checked_add(sectors_for(ce_data.len() as u64))
+            .ok_or_else(too_large)?;
         let catalog_lba = (!boot.is_empty()).then(|| {
             cursor += 1;
             cursor - 1
@@ -502,6 +576,8 @@ impl Plan {
             svd_lba,
             terminator_lba,
             catalog_lba,
+            ce_lba,
+            ce_data,
             data_end,
             total_sectors: cursor,
         })
@@ -510,4 +586,36 @@ impl Plan {
 
 fn too_large() -> Error {
     Error::Unsupported("a imagem excede o limite de 8 TiB do ISO9660".into())
+}
+
+/// Distribui as continuações do Rock Ridge numa área própria (sem cruzar setores).
+fn allocate_ce(ns: &mut NsPlan) -> Result<Vec<u8>> {
+    let sector = SECTOR as usize;
+    let mut data: Vec<u8> = Vec::new();
+    let all = ns
+        .dot_su
+        .iter_mut()
+        .chain(ns.dotdot_su.iter_mut())
+        .chain(ns.entries.iter_mut().flatten().map(|e| &mut e.su));
+    for su in all {
+        if su.overflow.is_empty() {
+            continue;
+        }
+        if su.overflow.len() > sector {
+            return Err(Error::Unsupported(
+                "atributos Rock Ridge grandes demais (link simbólico com destino muito longo?)"
+                    .into(),
+            ));
+        }
+        if su.overflow.len() % 2 == 1 {
+            su.overflow.push(0);
+        }
+        if data.len() % sector + su.overflow.len() > sector {
+            data.resize(data.len().div_ceil(sector) * sector, 0);
+        }
+        su.ce_sector = (data.len() / sector) as u32;
+        su.ce_off = (data.len() % sector) as u32;
+        data.extend_from_slice(&su.overflow);
+    }
+    Ok(data)
 }

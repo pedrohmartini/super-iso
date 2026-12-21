@@ -88,9 +88,9 @@ fn el_torito_bios_and_uefi_with_paths() {
     assert_eq!(c.entries[0].sector_count, 8);
     assert_eq!(c.entries[1].platform, Platform::Efi);
     assert_eq!(c.entries[1].sector_count, 128);
-    // Sem Joliet/UDF os nomes vêm em ISO9660 (maiúsculos).
-    assert_eq!(c.entries[0].path.as_deref(), Some("/BOOT/ETFSBOOT.COM"));
-    assert_eq!(c.entries[1].path.as_deref(), Some("/EFI/BOOT/EFI.IMG"));
+    // O xorriso grava Rock Ridge, então os nomes vêm com a caixa original.
+    assert_eq!(c.entries[0].path.as_deref(), Some("/boot/etfsboot.com"));
+    assert_eq!(c.entries[1].path.as_deref(), Some("/efi/boot/efi.img"));
 }
 
 #[test]

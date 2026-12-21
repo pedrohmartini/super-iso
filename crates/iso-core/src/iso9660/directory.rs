@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use super::rockridge::{Fetch, PosixInfo, parse_su};
 use crate::bytes::le_u32;
 use crate::datetime::DateTime;
 use crate::error::{Result, corrupt};
@@ -35,6 +36,8 @@ pub struct Entry {
     pub is_symlink: bool,
     /// Identificador do nó dentro da imagem (usado para detectar laços).
     pub node: u64,
+    /// Atributos POSIX do Rock Ridge (permissões, dono, destino de link simbólico).
+    pub posix: Option<PosixInfo>,
 }
 
 /// Como decodificar nomes: ASCII (ISO9660) ou UCS-2 big-endian (Joliet).
@@ -99,6 +102,7 @@ fn parse_record(rec: &[u8], block_size: u32) -> Result<Option<ParsedRecord>> {
             modified: DateTime::from_record(&rec[18..25]),
             is_symlink: false,
             node: u64::from(lba),
+            posix: None,
         },
         flags,
         raw_name: rec[33..33 + name_len].to_vec(),
@@ -136,6 +140,7 @@ pub(crate) fn parse_directory(
     data: &[u8],
     block_size: u32,
     enc: NameEncoding,
+    mut rock: Option<&mut Fetch<'_>>,
 ) -> Result<Vec<Entry>> {
     let bs = block_size as usize;
     let mut out: Vec<Entry> = Vec::new();
@@ -166,6 +171,28 @@ pub(crate) fn parse_directory(
         }
         let mut entry = parsed.entry_template;
         entry.name = decode_name(&parsed.raw_name, enc);
+        if let Some(fetch) = rock.as_deref_mut() {
+            // A área de uso do sistema começa depois do nome, em posição par.
+            let mut at = 33 + parsed.raw_name.len();
+            at += at % 2;
+            let su = rec.get(at..).unwrap_or(&[]);
+            let rr = parse_su(su, fetch);
+            if rr.found {
+                if let Some(n) = rr.name {
+                    entry.name = n;
+                }
+                if rr.mtime.is_some() {
+                    entry.modified = rr.mtime;
+                }
+                if rr.posix.relocated {
+                    continue;
+                }
+                if rr.posix.symlink.is_some() {
+                    entry.is_symlink = true;
+                }
+                entry.posix = Some(rr.posix);
+            }
+        }
         let multi = parsed.flags & FLAG_MULTI_EXTENT != 0;
 
         match pending.take() {

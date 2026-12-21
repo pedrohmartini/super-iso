@@ -4,7 +4,8 @@
 //! sobrevivem, e a imagem original nunca é alterada.
 
 use iso_core::{
-    BootImage, BuildOptions, EditOptions, Error, Iso, IsoBuilder, IsoEditor, Platform, Source,
+    Attrs, BootImage, BuildOptions, EditOptions, Error, Iso, IsoBuilder, IsoEditor, Platform,
+    Source,
 };
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
@@ -242,7 +243,7 @@ fn rename_errors_leave_tree_unchanged() {
 }
 
 #[test]
-fn refuses_udf_and_rock_ridge() {
+fn refuses_udf() {
     if !have("genisoimage") {
         eprintln!("genisoimage ausente: teste ignorado");
         return;
@@ -251,32 +252,82 @@ fn refuses_udf_and_rock_ridge() {
     let tree = dir.path().join("t");
     fs::create_dir(&tree).unwrap();
     fs::write(tree.join("a.txt"), "a").unwrap();
+    let iso = dir.path().join("x.iso");
+    let st = Command::new("genisoimage")
+        .args(["-udf", "-quiet", "-o"])
+        .arg(&iso)
+        .arg(&tree)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let err = IsoEditor::open(&iso, EditOptions::default()).unwrap_err();
+    assert!(
+        matches!(&err, Error::Unsupported(m) if m.contains("UDF")),
+        "{err:?}"
+    );
+}
 
-    for (flag, expect) in [("-udf", "UDF"), ("-R", "Rock Ridge")] {
-        let iso = dir.path().join("x.iso");
-        let st = Command::new("genisoimage")
-            .args([flag, "-quiet", "-o"])
-            .arg(&iso)
-            .arg(&tree)
-            .status()
-            .unwrap();
-        assert!(st.success());
-        let err = IsoEditor::open(&iso, EditOptions::default()).unwrap_err();
-        assert!(
-            matches!(&err, Error::Unsupported(m) if m.contains(expect)),
-            "{flag}: {err:?}"
-        );
-        if flag == "-R" {
-            let ed = IsoEditor::open(
-                &iso,
-                EditOptions {
-                    drop_rock_ridge: true,
-                },
-            )
-            .unwrap();
-            assert!(ed.warnings().iter().any(|w| w.contains("Rock Ridge")));
-        }
-    }
+/// ISO com Rock Ridge: nomes longos, permissões e links sobrevivem à edição.
+#[test]
+fn rock_ridge_is_preserved_when_editing() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = "nome_muito_longo_".repeat(12) + ".txt";
+    let mut b = IsoBuilder::new(BuildOptions {
+        rock_ridge: true,
+        ..BuildOptions::default()
+    });
+    b.add_file(&long, Source::memory(b"longo".to_vec()))
+        .unwrap();
+    b.add_file("bin/run.sh", Source::memory(b"#!/bin/sh\n".to_vec()))
+        .unwrap();
+    b.set_attrs(
+        "bin/run.sh",
+        Attrs {
+            mode: Some(0o755),
+            uid: 1000,
+            gid: 100,
+            ..Attrs::default()
+        },
+    )
+    .unwrap();
+    b.add_symlink("bin/atalho", "run.sh").unwrap();
+    b.add_symlink("abs", "/usr/bin/env").unwrap();
+    let src = dir.path().join("rr.iso");
+    b.write_file(&src, true, &mut |_, _| true).unwrap();
+
+    let mut ed = IsoEditor::open(&src, EditOptions::default()).unwrap();
+    assert!(ed.warnings().is_empty(), "{:?}", ed.warnings());
+    ed.add_file("novo.txt", Source::memory(b"n".to_vec()))
+        .unwrap();
+    ed.rename("bin/run.sh", "bin/executar.sh").unwrap();
+    let out = dir.path().join("rr2.iso");
+    ed.save(&out, true, &mut |_, _| true).unwrap();
+
+    let mut iso = open(&out);
+    assert_eq!(iso.namespace(), iso_core::Namespace::RockRidge);
+    assert_eq!(read_file(&mut iso, &long), b"longo");
+    let run = iso.lookup("bin/executar.sh").unwrap();
+    let p = run.posix.unwrap();
+    assert_eq!(p.mode, Some(0o100_755));
+    assert_eq!((p.uid, p.gid), (Some(1000), Some(100)));
+    let link = iso.lookup("bin/atalho").unwrap();
+    assert!(link.is_symlink);
+    assert_eq!(link.posix.unwrap().symlink.as_deref(), Some("run.sh"));
+    let abs = iso.lookup("abs").unwrap();
+    assert_eq!(abs.posix.unwrap().symlink.as_deref(), Some("/usr/bin/env"));
+
+    // Descartar o Rock Ridge de propósito.
+    let mut ed = IsoEditor::open(
+        &src,
+        EditOptions {
+            drop_rock_ridge: true,
+        },
+    )
+    .unwrap();
+    assert!(ed.warnings().iter().any(|w| w.contains("Rock Ridge")));
+    let dropped = dir.path().join("sem-rr.iso");
+    ed.save(&dropped, true, &mut |_, _| true).unwrap();
+    assert!(!open(&dropped).has_rock_ridge());
 }
 
 /// ISO híbrida com GPT e uma imagem EFI fora da árvore (como as ISOs do Ubuntu).

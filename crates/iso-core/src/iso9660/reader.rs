@@ -17,6 +17,8 @@ const MAX_DEPTH: usize = 256;
 pub enum Namespace {
     /// ISO9660 puro (nomes 8.3, maiúsculos).
     Primary,
+    /// ISO9660 com Rock Ridge: nomes longos, permissões e links simbólicos (ISOs de Linux).
+    RockRidge,
     /// Joliet (nomes longos em Unicode).
     Joliet,
     /// UDF (ISOs do Windows, arquivos acima de 4 GiB).
@@ -29,6 +31,7 @@ pub struct Iso<R> {
     info: VolumeInfo,
     root_primary: Entry,
     root_joliet: Option<Entry>,
+    rock_ridge: bool,
     udf: Option<Udf>,
     /// Motivo de o UDF, presente na imagem, não ter podido ser aberto.
     udf_error: Option<String>,
@@ -47,8 +50,11 @@ impl<R: Read + Seek> Iso<R> {
         } else {
             (None, None)
         };
+        let rock_ridge = detect_rock_ridge(&mut reader, &d.root_primary, d.info.block_size);
         let namespace = if udf.is_some() {
             Namespace::Udf
+        } else if rock_ridge {
+            Namespace::RockRidge
         } else if d.root_joliet.is_some() {
             Namespace::Joliet
         } else {
@@ -59,6 +65,7 @@ impl<R: Read + Seek> Iso<R> {
             info: d.info,
             root_primary: d.root_primary,
             root_joliet: d.root_joliet,
+            rock_ridge,
             udf,
             udf_error,
             namespace,
@@ -78,29 +85,9 @@ impl<R: Read + Seek> Iso<R> {
     }
 
     /// A árvore ISO9660 usa Rock Ridge (nomes longos, permissões e links no estilo Unix)?
-    /// Detecta a entrada `SP` no registro `.` do diretório raiz.
-    pub fn has_rock_ridge(&mut self) -> bool {
-        let Some(ext) = self.root_primary.extents.first().copied() else {
-            return false;
-        };
-        let bs = u64::from(self.info.block_size);
-        let mut buf = vec![0u8; 256];
-        let ok = self
-            .reader
-            .seek(SeekFrom::Start(u64::from(ext.lba) * bs))
-            .and_then(|_| self.reader.read_exact(&mut buf))
-            .is_ok();
-        if !ok {
-            return false;
-        }
-        let len = usize::from(buf[0]).min(buf.len());
-        let name_len = usize::from(buf[32]);
-        // A área de uso do sistema vem depois do nome, alinhada em número par.
-        let mut at = 33 + name_len;
-        if at % 2 == 1 {
-            at += 1;
-        }
-        len >= at + 7 && &buf[at..at + 2] == b"SP" && buf[at + 4] == 0xbe && buf[at + 5] == 0xef
+    /// Detectado pela entrada `SP` no registro `.` do diretório raiz.
+    pub fn has_rock_ridge(&self) -> bool {
+        self.rock_ridge
     }
 
     /// Dados do volume UDF, se a imagem tiver um UDF legível.
@@ -116,6 +103,9 @@ impl<R: Read + Seek> Iso<R> {
     pub fn set_namespace(&mut self, ns: Namespace) -> Result<()> {
         match ns {
             Namespace::Joliet if self.root_joliet.is_none() => return Err(Error::NoJoliet),
+            Namespace::RockRidge if !self.rock_ridge => {
+                return Err(Error::Unsupported("a imagem não tem Rock Ridge".into()));
+            }
             Namespace::Udf if self.udf.is_none() => {
                 return Err(Error::NoUdf(self.udf_error.clone()));
             }
@@ -136,7 +126,7 @@ impl<R: Read + Seek> Iso<R> {
 
     fn encoding(&self) -> NameEncoding {
         match self.namespace {
-            Namespace::Primary | Namespace::Udf => NameEncoding::Ascii,
+            Namespace::Primary | Namespace::RockRidge | Namespace::Udf => NameEncoding::Ascii,
             Namespace::Joliet => NameEncoding::Ucs2,
         }
     }
@@ -153,7 +143,22 @@ impl<R: Read + Seek> Iso<R> {
         self.file_reader(dir).read_to_end(&mut data)?;
         match (self.namespace, &self.udf) {
             (Namespace::Udf, Some(udf)) => udf.parse_dir(&mut self.reader, &data),
-            _ => parse_directory(&data, self.info.block_size, self.encoding()),
+            (Namespace::RockRidge, _) => {
+                let bs = u64::from(self.info.block_size);
+                let enc = self.encoding();
+                let reader = &mut self.reader;
+                let mut fetch = |lba: u32, off: u32, len: u32| read_at(reader, bs, lba, off, len);
+                let mut entries =
+                    parse_directory(&data, self.info.block_size, enc, Some(&mut fetch))?;
+                // Diretórios movidos (`CL`): o registro aponta para o diretório de verdade.
+                for e in &mut entries {
+                    if let Some(lba) = e.posix.as_ref().and_then(|p| p.child_link) {
+                        resolve_child_link(reader, bs, lba, e)?;
+                    }
+                }
+                Ok(entries)
+            }
+            _ => parse_directory(&data, self.info.block_size, self.encoding(), None),
         }
     }
 
@@ -338,4 +343,47 @@ impl<R: Read + Seek> Read for FileReader<'_, R> {
             return Ok(n);
         }
     }
+}
+
+/// Lê `len` bytes do bloco `lba`, deslocamento `off`.
+fn read_at<R: Read + Seek>(r: &mut R, bs: u64, lba: u32, off: u32, len: u32) -> Option<Vec<u8>> {
+    if len > 1 << 20 {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    r.seek(SeekFrom::Start(u64::from(lba) * bs + u64::from(off)))
+        .ok()?;
+    r.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// Faz `e` (marcador `CL`) apontar para o diretório movido, lendo o `.` dele.
+fn resolve_child_link<R: Read + Seek>(r: &mut R, bs: u64, lba: u32, e: &mut Entry) -> Result<()> {
+    let Some(buf) = read_at(r, bs, lba, 0, 256) else {
+        return corrupt("diretório movido (CL) fora da imagem");
+    };
+    let n = usize::from(buf[0]).min(buf.len());
+    let target = Entry::parse_root(&buf[..n], bs as u32)?;
+    e.is_dir = true;
+    e.size = target.size;
+    e.extents = target.extents;
+    e.node = target.node;
+    if target.modified.is_some() {
+        e.modified = target.modified;
+    }
+    Ok(())
+}
+
+/// Procura a entrada `SP` (SUSP) no registro `.` do diretório raiz.
+fn detect_rock_ridge<R: Read + Seek>(r: &mut R, root: &Entry, bs: u32) -> bool {
+    let Some(ext) = root.extents.first() else {
+        return false;
+    };
+    let Some(buf) = read_at(r, u64::from(bs), ext.lba, 0, 256) else {
+        return false;
+    };
+    let len = usize::from(buf[0]).min(buf.len());
+    let mut at = 33 + usize::from(buf[32]);
+    at += at % 2;
+    len >= at + 7 && &buf[at..at + 2] == b"SP" && buf[at + 4] == 0xbe && buf[at + 5] == 0xef
 }
