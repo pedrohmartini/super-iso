@@ -2,8 +2,8 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use iso_core::{
-    BootImage, BootInfo, BuildOptions, DateTime, Entry, Iso, IsoBuilder, IsoLevel, Namespace,
-    Platform, mbr_type_name,
+    BootImage, BootInfo, BuildOptions, DateTime, EditOptions, Entry, Iso, IsoBuilder, IsoEditor,
+    IsoLevel, Namespace, Platform, Source, mbr_type_name,
 };
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, IsTerminal, Write};
@@ -78,6 +78,47 @@ enum Command {
         /// Data fixa em segundos Unix (imagens reproduzíveis); também lê SOURCE_DATE_EPOCH
         #[arg(long)]
         timestamp: Option<i64>,
+        /// Não reabre e confere a imagem depois de gravar
+        #[arg(long)]
+        no_verify: bool,
+        /// Sobrescreve o arquivo de saída se ele já existir
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Edita uma ISO existente (adiciona, remove, move arquivos) mantendo o boot
+    Edit {
+        iso: PathBuf,
+        /// Grava a ISO editada neste arquivo (a original não é tocada)
+        #[arg(short, long, conflicts_with = "in_place")]
+        output: Option<PathBuf>,
+        /// Substitui a própria ISO (só depois de a nova imagem ser gravada e conferida)
+        #[arg(long)]
+        in_place: bool,
+        /// Remove um arquivo ou pasta da ISO (pode repetir)
+        #[arg(long, value_name = "CAMINHO")]
+        rm: Vec<String>,
+        /// Move ou renomeia dentro da ISO: --mv ORIGEM DESTINO (pode repetir)
+        #[arg(long, num_args = 2, value_names = ["ORIGEM", "DESTINO"])]
+        mv: Vec<String>,
+        /// Cria uma pasta vazia (pode repetir)
+        #[arg(long, value_name = "CAMINHO")]
+        mkdir: Vec<String>,
+        /// Adiciona ou substitui um arquivo: --add ARQUIVO DESTINO (pode repetir).
+        /// Se DESTINO terminar em / ou for uma pasta, usa o nome do arquivo.
+        #[arg(long, num_args = 2, value_names = ["ARQUIVO", "DESTINO"])]
+        add: Vec<String>,
+        /// Adiciona o conteúdo de uma pasta: --add-dir PASTA DESTINO (pode repetir)
+        #[arg(long, num_args = 2, value_names = ["PASTA", "DESTINO"])]
+        add_dir: Vec<String>,
+        /// Novo rótulo do volume
+        #[arg(long)]
+        label: Option<String>,
+        /// Aceita ISOs com Rock Ridge perdendo nomes longos, permissões e links
+        #[arg(long)]
+        drop_rock_ridge: bool,
+        /// Só mostra o que seria feito
+        #[arg(long)]
+        dry_run: bool,
         /// Não reabre e confere a imagem depois de gravar
         #[arg(long)]
         no_verify: bool,
@@ -178,6 +219,35 @@ fn run() -> Result<()> {
             boot_info_table,
             system_area,
             timestamp,
+            no_verify,
+            force,
+        }),
+        Command::Edit {
+            iso,
+            output,
+            in_place,
+            rm,
+            mv,
+            mkdir,
+            add,
+            add_dir,
+            label,
+            drop_rock_ridge,
+            dry_run,
+            no_verify,
+            force,
+        } => edit(&EditArgs {
+            iso,
+            output,
+            in_place,
+            rm,
+            mv,
+            mkdir,
+            add,
+            add_dir,
+            label,
+            drop_rock_ridge,
+            dry_run,
             no_verify,
             force,
         }),
@@ -393,6 +463,138 @@ fn build(a: &BuildArgs) -> Result<()> {
         .with_context(|| format!("falha ao criar {}", a.output.display()))?;
     if tty {
         eprintln!("\r  100%");
+    }
+    eprintln!(
+        "Pronto{}.",
+        if a.no_verify {
+            ""
+        } else {
+            " (imagem verificada)"
+        }
+    );
+    Ok(())
+}
+
+struct EditArgs {
+    iso: PathBuf,
+    output: Option<PathBuf>,
+    in_place: bool,
+    rm: Vec<String>,
+    mv: Vec<String>,
+    mkdir: Vec<String>,
+    add: Vec<String>,
+    add_dir: Vec<String>,
+    label: Option<String>,
+    drop_rock_ridge: bool,
+    dry_run: bool,
+    no_verify: bool,
+    force: bool,
+}
+
+fn edit(a: &EditArgs) -> Result<()> {
+    let out = match (&a.output, a.in_place) {
+        (Some(o), _) => o.clone(),
+        (None, true) => a.iso.clone(),
+        (None, false) => bail!("informe -o ARQUIVO (grava uma cópia) ou --in-place"),
+    };
+    if !a.in_place && !a.dry_run && out.exists() && !a.force {
+        bail!(
+            "{} já existe (use --force para sobrescrever)",
+            out.display()
+        );
+    }
+    if a.rm.is_empty()
+        && a.mv.is_empty()
+        && a.mkdir.is_empty()
+        && a.add.is_empty()
+        && a.add_dir.is_empty()
+        && a.label.is_none()
+    {
+        bail!("nada a fazer: use --add, --add-dir, --rm, --mv, --mkdir ou --label");
+    }
+
+    let mut ed = IsoEditor::open(
+        &a.iso,
+        EditOptions {
+            drop_rock_ridge: a.drop_rock_ridge,
+        },
+    )
+    .with_context(|| format!("não foi possível abrir {} para edição", a.iso.display()))?;
+
+    // Ordem fixa: remover, mover, criar pastas, adicionar.
+    for p in &a.rm {
+        if !ed.remove(p)? {
+            bail!("--rm: {p} não existe na ISO");
+        }
+        eprintln!("remove  {p}");
+    }
+    for pair in a.mv.chunks_exact(2) {
+        ed.rename(&pair[0], &pair[1])
+            .with_context(|| format!("--mv {} {}", pair[0], pair[1]))?;
+        eprintln!("move    {} -> {}", pair[0], pair[1]);
+    }
+    for p in &a.mkdir {
+        ed.add_dir(p)?;
+        eprintln!("pasta   {p}");
+    }
+    for pair in a.add.chunks_exact(2) {
+        let (src, dest) = (Path::new(&pair[0]), pair[1].as_str());
+        if !src.is_file() {
+            bail!("--add: {} não é um arquivo", src.display());
+        }
+        let name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .with_context(|| format!("nome inválido: {}", src.display()))?;
+        let target = if dest.is_empty() || dest.ends_with('/') || ed.is_dir(dest) {
+            format!("{}/{name}", dest.trim_end_matches('/'))
+        } else {
+            dest.to_string()
+        };
+        let replaced = ed.exists(&target);
+        ed.add_file(&target, Source::path(src))?;
+        eprintln!("{} {target}", if replaced { "troca  " } else { "adiciona" });
+    }
+    for pair in a.add_dir.chunks_exact(2) {
+        let src = Path::new(&pair[0]);
+        if !src.is_dir() {
+            bail!("--add-dir: {} não é uma pasta", src.display());
+        }
+        for w in ed.add_dir_from_disk(src, &pair[1])? {
+            eprintln!("aviso: {w}");
+        }
+        eprintln!("adiciona pasta {} em {}", src.display(), pair[1]);
+    }
+    if let Some(l) = &a.label {
+        ed.options_mut().volume_id.clone_from(l);
+    }
+
+    let total = ed.size_bytes()?;
+    for w in ed.warnings() {
+        eprintln!("aviso: {w}");
+    }
+    eprintln!("Resultado: {} ({})", out.display(), human(total));
+    if a.dry_run {
+        eprintln!("(simulação: nada foi gravado)");
+        return Ok(());
+    }
+    let tty = io::stderr().is_terminal();
+    let mut last_pct = u64::MAX;
+    let warnings = ed
+        .save(&out, !a.no_verify, &mut |done, total| {
+            let pct = done * 100 / total.max(1);
+            if tty && pct != last_pct {
+                last_pct = pct;
+                eprint!("\r  {pct:>3}%");
+            }
+            true
+        })
+        .with_context(|| format!("falha ao gravar {}", out.display()))?;
+    if tty {
+        eprintln!("\r  100%");
+    }
+    for w in warnings.iter().skip(ed.warnings().len()) {
+        eprintln!("aviso: {w}");
     }
     eprintln!(
         "Pronto{}.",
