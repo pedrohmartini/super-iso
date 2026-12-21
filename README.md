@@ -7,7 +7,7 @@ corrompem ou perdem o trabalho. O princípio do SuperISO é **nunca modificar a
 ISO original no lugar**: as edições acontecem numa árvore virtual e o resultado
 é gravado num arquivo temporário, verificado e só então renomeado.
 
-> Estado: em desenvolvimento inicial. Hoje só **lê** imagens (ISO9660, Joliet e UDF).
+> Estado: em desenvolvimento inicial. **Lê** ISO9660, Joliet e UDF e **cria** ISO9660/Joliet com boot.
 
 ## Recursos
 
@@ -18,8 +18,12 @@ ISO original no lugar**: as edições acontecem numa árvore virtual e o resulta
 | `boot-info`: entradas BIOS/UEFI do El Torito e MBR/GPT híbrido | ✅ |
 | Leitura de UDF 1.02–2.01 (ISOs do Windows, "UDF bridge") | ✅ |
 | UDF 2.50+ (partição de metadados) e VAT | ⬜ (erro claro ao encontrar) |
-| Rock Ridge | ⬜ |
-| Gravação / edição (adicionar, remover, renomear) | ⬜ |
+| **Criar ISO** (`build`): ISO9660 + Joliet + El Torito BIOS/UEFI, arquivos > 4 GiB | ✅ |
+| Gravação atômica com verificação (arquivo temporário → conferência → `rename`) | ✅ |
+| Rock Ridge (leitura e gravação) | ⬜ |
+| Gravar UDF ("UDF bridge" das ISOs do Windows) | ⬜ |
+| Gerar MBR/GPT híbrido (hoje só aceita `--system-area` pronto) | ⬜ |
+| Edição de ISO existente (adicionar, remover, renomear) | ⬜ |
 | Preservar boot BIOS/UEFI ao editar | ⬜ |
 | Interface gráfica (GTK4 no Linux, Slint no Windows) | ⬜ |
 
@@ -27,6 +31,8 @@ ISO original no lugar**: as edições acontecem numa árvore virtual e o resulta
 
 ```
 superiso info  imagem.iso
+superiso build pasta/ -o nova.iso --volume-id MEU_DISCO \
+    --boot-bios boot/etfsboot.com --boot-efi efi/boot/efiboot.img
 superiso boot-info imagem.iso
 superiso ls    imagem.iso /sources -lR
 superiso extract imagem.iso /sources -o saida/
