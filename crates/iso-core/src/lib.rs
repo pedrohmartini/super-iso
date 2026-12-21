@@ -20,4 +20,6 @@ pub use datetime::DateTime;
 pub use error::{Error, Result};
 pub use iso9660::{Entry, Extent, FileReader, Iso, Namespace, VolumeInfo};
 pub use udf::UdfInfo;
-pub use write::{BootImage, BuildOptions, IsoBuilder, IsoLevel, Source};
+pub use write::{
+    BootImage, BuildOptions, HIDDEN_PREFIX, HOLE, IsoBuilder, IsoLevel, Layout, Source,
+};

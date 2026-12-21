@@ -97,6 +97,7 @@ fn built_iso_boots_in_qemu_bios() {
         platform: Platform::X86,
         load_size: Some(1),
         boot_info_table: false,
+        grub2_boot_info: false,
     }]);
     let dir = tempfile::tempdir().unwrap();
     let iso = dir.path().join("boot.iso");

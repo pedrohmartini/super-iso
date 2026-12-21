@@ -18,7 +18,16 @@ pub enum Source {
     Memory(Arc<[u8]>),
     /// `n` bytes zero (útil em testes e para arquivos esparsos).
     Zeros(u64),
+    /// Trechos de outra imagem ISO (usado ao editar uma ISO existente).
+    /// Cada trecho é `(deslocamento, tamanho)`; deslocamento [`HOLE`] lê-se como zeros.
+    Image {
+        path: PathBuf,
+        ranges: Arc<[(u64, u64)]>,
+    },
 }
+
+/// Deslocamento que marca um trecho esparso (sem dados) em [`Source::Image`].
+pub const HOLE: u64 = u64::MAX;
 
 impl Source {
     pub fn path(p: impl Into<PathBuf>) -> Self {
@@ -27,6 +36,14 @@ impl Source {
 
     pub fn memory(data: impl Into<Arc<[u8]>>) -> Self {
         Source::Memory(data.into())
+    }
+
+    /// Trechos `(deslocamento, tamanho)` de uma imagem existente.
+    pub fn image(path: impl Into<PathBuf>, ranges: Vec<(u64, u64)>) -> Self {
+        Source::Image {
+            path: path.into(),
+            ranges: ranges.into(),
+        }
     }
 }
 
@@ -105,6 +122,41 @@ impl DirNode {
         }
         dir.children.insert((*name).to_string(), Node::File(file));
         Ok(())
+    }
+
+    /// Retira (sem descartar) um nó, para renomear/mover.
+    pub(crate) fn take(&mut self, path: &str) -> Result<Option<Node>> {
+        let comps = components(path)?;
+        let Some((name, parents)) = comps.split_last() else {
+            return Err(Error::InvalidName(format!("{path:?}")));
+        };
+        let mut cur = self;
+        for c in parents {
+            cur = match cur.children.get_mut(*c) {
+                Some(Node::Dir(d)) => d,
+                _ => return Ok(None),
+            };
+        }
+        Ok(cur.children.remove(*name))
+    }
+
+    /// Coloca um nó em `path`, criando os diretórios pais. Falha se já existir.
+    pub(crate) fn put(&mut self, path: &str, node: Node) -> Result<()> {
+        let comps = components(path)?;
+        let Some((name, parents)) = comps.split_last() else {
+            return Err(Error::InvalidName(format!("{path:?}")));
+        };
+        let dir = self.make_dirs(parents)?;
+        if dir.children.contains_key(*name) {
+            return Err(Error::InvalidName(format!("{path:?} já existe")));
+        }
+        dir.children.insert((*name).to_string(), node);
+        Ok(())
+    }
+
+    pub(crate) fn dir_mut(&mut self, path: &str) -> Result<&mut DirNode> {
+        let comps = components(path)?;
+        self.make_dirs(&comps)
     }
 
     pub(crate) fn remove(&mut self, path: &str) -> Result<bool> {

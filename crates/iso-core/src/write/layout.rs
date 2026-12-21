@@ -33,6 +33,9 @@ pub(crate) struct FlatFile {
     pub mtime: DateTime,
     pub lba: u32,
     pub boot_info_table: bool,
+    pub grub2_info: bool,
+    /// Compartilha os setores de outro arquivo com os mesmos dados (hard links de uma ISO editada).
+    pub alias_of: Option<usize>,
 }
 
 impl FlatFile {
@@ -102,6 +105,8 @@ pub(crate) struct Plan {
     pub svd_lba: Option<u32>,
     pub terminator_lba: u32,
     pub catalog_lba: Option<u32>,
+    /// Setor logo após o último dado de arquivo.
+    pub data_end: u32,
     pub total_sectors: u32,
 }
 
@@ -157,6 +162,8 @@ impl Flattener<'_> {
                         mtime,
                         lba: 0,
                         boot_info_table: false,
+                        grub2_info: false,
+                        alias_of: None,
                     });
                     kids.push((name.clone(), Child::File(idx)));
                 }
@@ -316,6 +323,7 @@ impl Plan {
         options: &BuildOptions,
         root: &DirNode,
         boot_images: &[BootImage],
+        hidden: &[super::tree::FileNode],
     ) -> Result<Plan> {
         let now = DateTime::now();
         let mut fl = Flattener {
@@ -332,6 +340,19 @@ impl Plan {
         });
         fl.walk(root, 0, "");
         let (dirs, mut files) = (fl.dirs, fl.files);
+        // Dados ocultos vêm depois dos arquivos, com um "caminho" reservado.
+        for (i, h) in hidden.iter().enumerate() {
+            files.push(FlatFile {
+                path: format!("{}{i}", super::HIDDEN_PREFIX),
+                source: h.source.clone(),
+                size: h.size,
+                mtime: now,
+                lba: 0,
+                boot_info_table: false,
+                grub2_info: false,
+                alias_of: None,
+            });
+        }
 
         // Imagens de boot: resolve o caminho na árvore.
         let by_path: HashMap<&str, usize> = files
@@ -356,9 +377,24 @@ impl Plan {
                     u16::try_from(size.div_ceil(512)).unwrap_or(u16::MAX)
                 }
             });
-            boot.push((b.platform.id(), idx, sector_count, b.boot_info_table));
+            boot.push((
+                b.platform.id(),
+                idx,
+                sector_count,
+                b.boot_info_table,
+                b.grub2_boot_info,
+            ));
         }
-        for &(_, idx, _, table) in &boot {
+        for &(_, idx, _, table, grub2) in &boot {
+            if grub2 {
+                if files[idx].size < 0x1b8 {
+                    return Err(Error::InvalidName(format!(
+                        "{}: pequeno demais para a informação de boot do GRUB2",
+                        files[idx].path
+                    )));
+                }
+                files[idx].grub2_info = true;
+            }
             if table {
                 if files[idx].size < 64 {
                     return Err(Error::InvalidName(format!(
@@ -371,7 +407,7 @@ impl Plan {
         }
         let boot: Vec<BootEntryPlan> = boot
             .into_iter()
-            .map(|(platform_id, file, sector_count, _)| BootEntryPlan {
+            .map(|(platform_id, file, sector_count, _, _)| BootEntryPlan {
                 platform_id,
                 file,
                 sector_count,
@@ -417,10 +453,40 @@ impl Plan {
             cursor += 1;
             cursor - 1
         });
-        for f in &mut files {
-            f.lba = cursor;
-            cursor = cursor.checked_add(f.sectors()).ok_or_else(too_large)?;
+        // Arquivos de uma ISO editada que apontam para os mesmos trechos (hard links)
+        // continuam compartilhando os dados.
+        let mut seen: HashMap<(&std::path::Path, &[(u64, u64)]), usize> = HashMap::new();
+        let mut aliases = Vec::new();
+        for (i, f) in files.iter().enumerate() {
+            if let Source::Image { path, ranges } = &f.source {
+                if f.size > 0 && !f.boot_info_table && !f.grub2_info {
+                    match seen.entry((path.as_path(), &ranges[..])) {
+                        std::collections::hash_map::Entry::Occupied(o) => {
+                            aliases.push((i, *o.get()));
+                        }
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            v.insert(i);
+                        }
+                    }
+                }
+            }
         }
+        for (i, of) in aliases {
+            files[i].alias_of = Some(of);
+        }
+        for i in 0..files.len() {
+            if let Some(of) = files[i].alias_of {
+                files[i].lba = files[of].lba;
+                continue;
+            }
+            files[i].lba = cursor;
+            cursor = cursor
+                .checked_add(files[i].sectors())
+                .ok_or_else(too_large)?;
+        }
+        let data_end = cursor;
+        let trailing = sectors_for(options.trailing.len() as u64);
+        cursor = cursor.checked_add(trailing).ok_or_else(too_large)?;
 
         Ok(Plan {
             options: options.clone(),
@@ -435,6 +501,7 @@ impl Plan {
             svd_lba,
             terminator_lba,
             catalog_lba,
+            data_end,
             total_sectors: cursor,
         })
     }

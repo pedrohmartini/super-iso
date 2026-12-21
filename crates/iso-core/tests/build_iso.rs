@@ -236,12 +236,14 @@ fn bootable_image_matches_xorriso_report() {
             platform: Platform::X86,
             load_size: Some(8),
             boot_info_table: false,
+            grub2_boot_info: false,
         },
         BootImage {
             path: "/efi/boot/efi.img".into(),
             platform: Platform::Efi,
             load_size: None,
             boot_info_table: false,
+            grub2_boot_info: false,
         },
     ]);
     let bytes = to_bytes(&b);
@@ -293,6 +295,7 @@ fn boot_info_table_is_patched_for_isolinux() {
         platform: Platform::X86,
         load_size: None,
         boot_info_table: true,
+        grub2_boot_info: false,
     }]);
     let bytes = to_bytes(&b);
     let mut iso = Iso::open(Cursor::new(bytes)).unwrap();
@@ -393,6 +396,7 @@ fn builder_rejects_bad_names_and_conflicts() {
         platform: Platform::X86,
         load_size: None,
         boot_info_table: false,
+        grub2_boot_info: false,
     }]);
     assert!(b.volume_size_bytes().is_err());
 }

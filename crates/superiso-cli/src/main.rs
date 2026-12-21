@@ -363,6 +363,7 @@ fn build(a: &BuildArgs) -> Result<()> {
             platform: Platform::X86,
             load_size: a.boot_load_size,
             boot_info_table: a.boot_info_table,
+            grub2_boot_info: false,
         });
     }
     if let Some(path) = &a.boot_efi {
@@ -371,6 +372,7 @@ fn build(a: &BuildArgs) -> Result<()> {
             platform: Platform::Efi,
             load_size: None,
             boot_info_table: false,
+            grub2_boot_info: false,
         });
     }
     builder.set_boot(boot);

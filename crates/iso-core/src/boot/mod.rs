@@ -4,6 +4,7 @@
 
 mod eltorito;
 mod hybrid;
+pub(crate) mod remap;
 
 pub(crate) use eltorito::read_catalog;
 pub use eltorito::{BootEntry, BootMedia, ElTorito, Platform};

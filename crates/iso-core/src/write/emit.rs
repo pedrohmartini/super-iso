@@ -2,10 +2,10 @@
 //! Serialização: descritores, tabelas de caminhos, diretórios, catálogo e dados.
 
 use super::layout::{Child, MAX_EXTENT, NsKind, NsPlan, Plan, SECTOR, place, record_len};
-use super::tree::Source;
+use super::tree::{HOLE, Source};
 use crate::error::{Error, Result};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 
 const COPY_BUF: usize = 1 << 20;
 
@@ -329,6 +329,21 @@ fn read_all(src: &Source, size: u64, label: &str) -> Result<Vec<u8>> {
         }
         Source::Memory(m) => data.extend_from_slice(m),
         Source::Zeros(n) => data.resize(*n as usize, 0),
+        Source::Image { path, ranges } => {
+            let mut f = File::open(path)?;
+            for &(off, len) in ranges.iter() {
+                if off == HOLE {
+                    data.resize(data.len() + len as usize, 0);
+                } else {
+                    f.seek(SeekFrom::Start(off))?;
+                    let before = data.len();
+                    (&mut f).take(len).read_to_end(&mut data)?;
+                    if (data.len() - before) as u64 != len {
+                        return Err(Error::SourceChanged(label.to_string()));
+                    }
+                }
+            }
+        }
     }
     if data.len() as u64 != size {
         return Err(Error::SourceChanged(label.to_string()));
@@ -358,13 +373,19 @@ fn write_file_data<W: Write>(
     buf: &mut [u8],
 ) -> Result<()> {
     let f = &plan.files[idx];
-    if f.size == 0 {
+    if f.size == 0 || f.alias_of.is_some() {
         return Ok(());
     }
     out.expect_sector(f.lba, &f.path)?;
-    if f.boot_info_table {
+    if f.boot_info_table || f.grub2_info {
         let mut data = read_all(&f.source, f.size, &f.path)?;
-        patch_boot_info_table(&mut data, plan.pvd_lba, f.lba);
+        if f.boot_info_table {
+            patch_boot_info_table(&mut data, plan.pvd_lba, f.lba);
+        }
+        if f.grub2_info {
+            let sector512 = u64::from(f.lba) * 4;
+            data[0x1b0..0x1b8].copy_from_slice(&sector512.to_le_bytes());
+        }
         out.put(&data)?;
     } else {
         match &f.source {
@@ -384,6 +405,38 @@ fn write_file_data<W: Write>(
                     out.zeros(k)?;
                     left -= k;
                     out.tick()?;
+                }
+            }
+            Source::Image { path, ranges } => {
+                let mut file = File::open(path)?;
+                let changed = || Error::SourceChanged(path.display().to_string());
+                let file_len = file.metadata()?.len();
+                for &(off, len) in ranges.iter() {
+                    if off == HOLE {
+                        let mut left = len;
+                        while left > 0 {
+                            let k = left.min(COPY_BUF as u64);
+                            out.zeros(k)?;
+                            left -= k;
+                            out.tick()?;
+                        }
+                        continue;
+                    }
+                    if off.checked_add(len).is_none_or(|end| end > file_len) {
+                        return Err(changed());
+                    }
+                    file.seek(SeekFrom::Start(off))?;
+                    let mut left = len;
+                    while left > 0 {
+                        let want = left.min(buf.len() as u64) as usize;
+                        let n = file.read(&mut buf[..want])?;
+                        if n == 0 {
+                            return Err(changed());
+                        }
+                        out.put(&buf[..n])?;
+                        left -= n as u64;
+                        out.tick()?;
+                    }
                 }
             }
             Source::Path(p) => {
@@ -466,6 +519,9 @@ pub(crate) fn write_image<W: Write>(
     for idx in 0..plan.files.len() {
         write_file_data(&mut out, plan, idx, &mut buf)?;
     }
+    out.expect_sector(plan.data_end, "fim dos dados")?;
+    out.put(&plan.options.trailing)?;
+    out.pad_to_sector()?;
     out.expect_sector(plan.total_sectors, "fim da imagem")?;
     out.inner.flush()?;
     out.tick()
