@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/iso-core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+thiserror = "2"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+indexing_slicing = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

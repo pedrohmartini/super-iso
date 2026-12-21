@@ -1,0 +1,16 @@
+[package]
+name = "iso-core"
+description = "Leitura (e futuramente escrita) de imagens ISO9660/Joliet/UDF"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
