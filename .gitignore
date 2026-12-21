@@ -1,3 +1,6 @@
 /target
+/dist/.novo-*
 *.iso.tmp
 /tests/fixtures/*.iso
+ISOs/
+/dist/
