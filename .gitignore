@@ -1,0 +1,3 @@
+/target
+*.iso.tmp
+/tests/fixtures/*.iso

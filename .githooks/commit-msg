@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Valida a primeira linha da mensagem no padrão Conventional Commits.
+# Ative com:  git config core.hooksPath .githooks
+first_line=$(head -n1 "$1")
+pattern='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9-]+\))?!?: .{1,72}$'
+
+# Merge/revert/fixup gerados pelo git passam direto.
+case "$first_line" in Merge\ *|Revert\ \"*|fixup!\ *|squash!\ *) exit 0 ;; esac
+
+if ! [[ "$first_line" =~ $pattern ]]; then
+  cat >&2 <<MSG
+Mensagem de commit fora do padrão:
+  $first_line
+
+Use:  tipo(escopo): descrição curta no imperativo   (até 72 caracteres)
+Tipos:   feat fix docs style refactor perf test build ci chore revert
+Escopos: core udf iso9660 cli app gui deps (opcional)
+Exemplo: feat(udf): read File Set Descriptor and root directory
+Veja CONTRIBUTING.md
+MSG
+  exit 1
+fi
