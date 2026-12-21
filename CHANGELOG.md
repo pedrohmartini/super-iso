@@ -1,0 +1,11 @@
+# Changelog
+
+Versionamento [SemVer](https://semver.org/lang/pt-BR/) com `0.`: **MINOR** para funcionalidade
+nova, **PATCH** para correção. A versão fica no `Cargo.toml`; cada release ganha a tag
+`vX.Y.Z` (veja `empacotamento/bump-versao.sh`).
+
+## [0.1.0] — 2026-12-20
+
+- Leitura de ISO9660, Joliet e UDF, com informações de boot (El Torito, MBR/GPT híbrido).
+- Comandos `info`, `boot-info`, `ls`, `extract` e `cat`.
+- Comando `build`: cria ISO9660 + Joliet com boot BIOS/UEFI, gravação atômica e verificação.

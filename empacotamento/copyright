@@ -1,0 +1,15 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: superiso
+Source: https://github.com/pedrohmartini/super-iso
+
+Files: *
+Copyright: 2026 Pedro Martini
+License: GPL-3+
+
+License: GPL-3+
+ Este programa é software livre; você pode redistribuí-lo e/ou modificá-lo sob os
+ termos da Licença Pública Geral GNU, conforme publicada pela Free Software
+ Foundation; na versão 3 da Licença, ou (a seu critério) qualquer versão posterior.
+ .
+ Na instalação do Debian/Ubuntu, o texto completo está em
+ /usr/share/common-licenses/GPL-3.

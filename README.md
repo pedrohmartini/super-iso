@@ -61,3 +61,7 @@ Veja [CONTRIBUTING.md](CONTRIBUTING.md) (padrão de commits e verificações).
 ## Licença
 
 [GPL-3.0-or-later](LICENSE): software livre; quem distribuir versões modificadas deve manter a mesma licença e disponibilizar o código.
+
+## Pacote .deb
+
+`./gerar-deb.sh` compila em Ubuntu 24.04 (Docker), instala o pacote em Ubuntu 24.04/26.04, Linux Mint 22 e Debian 13/testing, roda um teste de `superiso build` + `ls` em cada um e só então grava em `dist/`. Segue o mesmo padrão do Super AloLinux; a configuração fica em `empacotamento/projeto.conf` e as versões saem com `empacotamento/bump-versao.sh X.Y.Z`.
