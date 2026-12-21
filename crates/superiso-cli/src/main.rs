@@ -1,0 +1,306 @@
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use iso_core::{Entry, Iso, Namespace};
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(Parser)]
+#[command(
+    name = "superiso",
+    version,
+    about = "Cria e edita imagens ISO com segurança"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Ns {
+    /// Joliet se existir, senão ISO9660 puro
+    Auto,
+    /// ISO9660 puro (nomes 8.3)
+    Primary,
+    /// Joliet (nomes longos/Unicode)
+    Joliet,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Mostra informações do volume (rótulo, tamanho, Joliet, boot, UDF)
+    Info { iso: PathBuf },
+    /// Lista arquivos e diretórios
+    Ls {
+        iso: PathBuf,
+        /// Diretório a listar
+        #[arg(default_value = "/")]
+        path: String,
+        /// Formato longo (tamanho e data)
+        #[arg(short, long)]
+        long: bool,
+        /// Recursivo
+        #[arg(short = 'R', long)]
+        recursive: bool,
+        #[arg(long, value_enum, default_value = "auto")]
+        names: Ns,
+    },
+    /// Extrai arquivos ou diretórios para uma pasta
+    Extract {
+        iso: PathBuf,
+        /// Caminho dentro da ISO (padrão: tudo)
+        #[arg(default_value = "/")]
+        path: String,
+        /// Pasta de destino
+        #[arg(short, long, default_value = ".")]
+        output: PathBuf,
+        /// Mostra cada arquivo extraído
+        #[arg(short, long)]
+        verbose: bool,
+        #[arg(long, value_enum, default_value = "auto")]
+        names: Ns,
+    },
+    /// Escreve o conteúdo de um arquivo da ISO na saída padrão
+    Cat {
+        iso: PathBuf,
+        path: String,
+        #[arg(long, value_enum, default_value = "auto")]
+        names: Ns,
+    },
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("erro: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    match Cli::parse().command {
+        Command::Info { iso } => info(&iso),
+        Command::Ls {
+            iso,
+            path,
+            long,
+            recursive,
+            names,
+        } => ls(&iso, &path, long, recursive, names),
+        Command::Extract {
+            iso,
+            path,
+            output,
+            verbose,
+            names,
+        } => extract(&iso, &path, &output, verbose, names),
+        Command::Cat { iso, path, names } => cat(&iso, &path, names),
+    }
+}
+
+fn open(path: &Path, names: Ns) -> Result<Iso<BufReader<File>>> {
+    let f =
+        File::open(path).with_context(|| format!("não foi possível abrir {}", path.display()))?;
+    let mut iso = Iso::open(BufReader::with_capacity(256 * 1024, f))
+        .with_context(|| format!("falha ao ler {}", path.display()))?;
+    match names {
+        Ns::Auto => {}
+        Ns::Primary => iso.set_namespace(Namespace::Primary)?,
+        Ns::Joliet => iso.set_namespace(Namespace::Joliet)?,
+    }
+    Ok(iso)
+}
+
+fn human(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+fn info(path: &Path) -> Result<()> {
+    let iso = open(path, Ns::Auto)?;
+    let i = iso.info();
+    let opt = |s: &str| {
+        if s.is_empty() {
+            "-".to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    println!("Rótulo:        {}", opt(&i.volume_id));
+    println!("Sistema:       {}", opt(&i.system_id));
+    println!("Publicador:    {}", opt(&i.publisher_id));
+    println!("Aplicativo:    {}", opt(&i.application_id));
+    println!(
+        "Tamanho:       {} ({} blocos de {} B)",
+        human(i.volume_size_bytes()),
+        i.volume_space_blocks,
+        i.block_size
+    );
+    if let Some(d) = i.created {
+        println!("Criada em:     {d}");
+    }
+    if let Some(d) = i.modified {
+        println!("Modificada em: {d}");
+    }
+    match i.joliet_level {
+        Some(l) => println!("Joliet:        sim (nível {l})"),
+        None => println!("Joliet:        não"),
+    }
+    match i.boot_catalog_lba {
+        Some(l) => println!("Bootável:      sim (El Torito, catálogo no setor {l})"),
+        None => println!("Bootável:      não (sem El Torito)"),
+    }
+    if i.has_udf() {
+        println!("UDF:           sim ({})", i.udf_markers.join(", "));
+    } else {
+        println!("UDF:           não");
+    }
+    Ok(())
+}
+
+fn print_entry(path: &str, e: &Entry, long: bool) {
+    let shown = if e.is_dir {
+        format!("{path}/")
+    } else {
+        path.to_string()
+    };
+    if long {
+        let date = e.modified.map_or_else(
+            || "                   ".to_string(),
+            |d| {
+                let s = d.to_string();
+                s[..19].to_string()
+            },
+        );
+        println!(
+            "{} {:>12} {date} {shown}",
+            if e.is_dir { 'd' } else { '-' },
+            if e.is_dir {
+                String::new()
+            } else {
+                e.size.to_string()
+            }
+        );
+    } else {
+        println!("{shown}");
+    }
+}
+
+fn ls(path: &Path, dir: &str, long: bool, recursive: bool, names: Ns) -> Result<()> {
+    let mut iso = open(path, names)?;
+    let target = iso.lookup(dir)?;
+    if !target.is_dir {
+        print_entry(dir.trim_start_matches('/'), &target, long);
+        return Ok(());
+    }
+    iso.walk(&target, &mut |p, e| {
+        print_entry(p, e, long);
+        Ok(recursive)
+    })?;
+    Ok(())
+}
+
+fn cat(path: &Path, file: &str, names: Ns) -> Result<()> {
+    let mut iso = open(path, names)?;
+    let entry = iso.lookup(file)?;
+    let mut r = iso.open_file(&entry)?;
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    io::copy(&mut r, &mut out)?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Nome de componente seguro para criar no disco (evita `..`, `/`, etc.).
+fn is_safe_component(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', '\0'])
+        && !(cfg!(windows) && name.contains([':', '*', '?', '"', '<', '>', '|']))
+}
+
+fn extract(iso_path: &Path, target: &str, out: &Path, verbose: bool, names: Ns) -> Result<()> {
+    let mut iso = open(iso_path, names)?;
+    let entry = iso.lookup(target)?;
+    fs::create_dir_all(out).with_context(|| format!("não foi possível criar {}", out.display()))?;
+
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let mut skipped = 0u64;
+
+    if entry.is_dir {
+        // Raiz extrai o conteúdo direto; outro diretório vira uma subpasta.
+        let base = if entry.name.is_empty() {
+            out.to_path_buf()
+        } else if is_safe_component(&entry.name) {
+            out.join(&entry.name)
+        } else {
+            bail!("nome de diretório inseguro: {:?}", entry.name);
+        };
+        fs::create_dir_all(&base)?;
+        let mut work: Vec<(PathBuf, Entry)> = Vec::new();
+        iso.walk(&entry, &mut |p, e| {
+            let comps: Vec<&str> = p.split('/').collect();
+            if !comps.iter().all(|c| is_safe_component(c)) {
+                eprintln!("aviso: ignorando nome inseguro: {p:?}");
+                skipped += 1;
+                return Ok(false);
+            }
+            let mut dest = base.clone();
+            dest.extend(&comps);
+            work.push((dest, e.clone()));
+            Ok(true)
+        })?;
+        for (dest, e) in work {
+            if e.is_dir {
+                fs::create_dir_all(&dest)?;
+            } else {
+                bytes += write_file(&mut iso, &e, &dest, verbose)?;
+                files += 1;
+            }
+        }
+    } else {
+        if !is_safe_component(&entry.name) {
+            bail!("nome de arquivo inseguro: {:?}", entry.name);
+        }
+        bytes += write_file(&mut iso, &entry, &out.join(&entry.name), verbose)?;
+        files += 1;
+    }
+    eprintln!(
+        "{files} arquivo(s), {} extraídos para {}",
+        human(bytes),
+        out.display()
+    );
+    if skipped > 0 {
+        eprintln!("{skipped} item(ns) ignorado(s) por nome inseguro");
+    }
+    Ok(())
+}
+
+fn write_file(
+    iso: &mut Iso<BufReader<File>>,
+    e: &Entry,
+    dest: &Path,
+    verbose: bool,
+) -> Result<u64> {
+    if verbose {
+        eprintln!("{}", dest.display());
+    }
+    let mut r = iso.open_file(e)?;
+    let f =
+        File::create(dest).with_context(|| format!("não foi possível criar {}", dest.display()))?;
+    let mut w = BufWriter::with_capacity(256 * 1024, f);
+    let n = io::copy(&mut r, &mut w).with_context(|| format!("falha ao extrair {}", e.name))?;
+    w.flush()?;
+    Ok(n)
+}

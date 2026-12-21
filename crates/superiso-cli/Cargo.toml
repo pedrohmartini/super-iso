@@ -1,0 +1,19 @@
+[package]
+name = "superiso-cli"
+description = "Interface de linha de comando do SuperISO"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "superiso"
+path = "src/main.rs"
+
+[dependencies]
+iso-core = { path = "../iso-core" }
+anyhow.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true
