@@ -4,12 +4,17 @@
 //! O parser trata a imagem como entrada **não confiável**: nenhum caminho de
 //! leitura deve entrar em pânico, qualquer inconsistência vira [`Error::Corrupt`].
 
+mod boot;
 mod bytes;
 mod datetime;
 mod error;
 mod iso9660;
 mod udf;
 
+pub use boot::{
+    BootEntry, BootInfo, BootMedia, ElTorito, Gpt, GptPartition, Hybrid, Mbr, MbrPartition,
+    Platform, mbr_type_name,
+};
 pub use datetime::DateTime;
 pub use error::{Error, Result};
 pub use iso9660::{Entry, Extent, FileReader, Iso, Namespace, VolumeInfo};

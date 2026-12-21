@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::descriptor::{VolumeInfo, read_descriptors};
 use super::directory::{Entry, Extent, NameEncoding, parse_directory};
+use crate::boot::{BootInfo, read_catalog, read_hybrid};
 use crate::error::{Error, Result, corrupt};
 use crate::udf::{Udf, UdfInfo};
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom};
 
 /// Tamanho máximo aceito para um diretório (proteção contra imagens corrompidas).
@@ -195,6 +197,41 @@ impl<R: Read + Seek> Iso<R> {
         }
         stack.pop();
         Ok(())
+    }
+
+    /// Informações de boot: catálogo El Torito (com o caminho de cada imagem
+    /// de boot na árvore atual) e cabeçalho híbrido MBR/GPT.
+    pub fn boot_info(&mut self) -> Result<BootInfo> {
+        let hybrid = read_hybrid(&mut self.reader)?;
+        let (mut el_torito, mut el_torito_error) = (None, None);
+        if let Some(lba) = self.info.boot_catalog_lba {
+            match read_catalog(&mut self.reader, lba, self.info.volume_space_blocks) {
+                Ok(c) => el_torito = Some(c),
+                Err(e) => el_torito_error = Some(e.to_string()),
+            }
+        }
+        if let Some(c) = &mut el_torito {
+            let wanted: HashSet<u32> = c.entries.iter().map(|e| e.load_lba).collect();
+            let mut found: HashMap<u32, String> = HashMap::new();
+            let root = self.root();
+            // Uma árvore ilegível não impede mostrar o catálogo, só os caminhos.
+            let _ = self.walk(&root, &mut |path, e| {
+                if let Some(x) = e.extents.first().filter(|x| !e.is_dir && !x.sparse) {
+                    if wanted.contains(&x.lba) {
+                        found.entry(x.lba).or_insert_with(|| format!("/{path}"));
+                    }
+                }
+                Ok(true)
+            });
+            for e in &mut c.entries {
+                e.path = found.get(&e.load_lba).cloned();
+            }
+        }
+        Ok(BootInfo {
+            el_torito,
+            el_torito_error,
+            hybrid,
+        })
     }
 
     /// Abre um arquivo para leitura sequencial.
