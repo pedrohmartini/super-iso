@@ -107,6 +107,7 @@ impl IsoEditor {
             trailing: Vec::new(),
             rock_ridge: keep_rr,
             udf: has_udf,
+            hybrid: None,
         };
         let mut builder = IsoBuilder::new(options);
 

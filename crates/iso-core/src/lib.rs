@@ -23,5 +23,6 @@ pub use error::{Error, Result};
 pub use iso9660::{Entry, Extent, FileReader, Iso, Namespace, PosixInfo, VolumeInfo};
 pub use udf::UdfInfo;
 pub use write::{
-    Attrs, BootImage, BuildOptions, HIDDEN_PREFIX, HOLE, IsoBuilder, IsoLevel, Layout, Source,
+    Attrs, BootImage, BuildOptions, HIDDEN_PREFIX, HOLE, HybridMode, HybridOptions, IsoBuilder,
+    IsoLevel, Layout, MbrCode, Source,
 };

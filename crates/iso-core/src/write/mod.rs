@@ -7,6 +7,7 @@
 //! que um erro nunca deixa uma imagem pela metade no destino.
 
 mod emit;
+mod hybrid;
 mod layout;
 mod names;
 mod rockridge;
@@ -14,6 +15,7 @@ mod tree;
 mod udf;
 mod verify;
 
+pub use hybrid::{HybridMode, HybridOptions, MbrCode};
 pub use tree::{Attrs, HOLE, Source};
 
 use crate::boot::Platform;
@@ -58,6 +60,9 @@ pub struct BuildOptions {
     pub rock_ridge: bool,
     /// Grava também uma partição UDF 1.02 ("UDF bridge"), como nas ISOs do Windows.
     pub udf: bool,
+    /// Gera o cabeçalho híbrido (MBR ou GPT) para gravar a ISO direto num pendrive.
+    /// Tem precedência sobre `system_area` e exige `trailing` vazio.
+    pub hybrid: Option<HybridOptions>,
 }
 
 impl Default for BuildOptions {
@@ -75,6 +80,7 @@ impl Default for BuildOptions {
             trailing: Vec::new(),
             rock_ridge: false,
             udf: false,
+            hybrid: None,
         }
     }
 }

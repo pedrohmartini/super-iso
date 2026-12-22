@@ -490,7 +490,7 @@ pub(crate) fn write_image<W: Write>(
     out.tick()?;
 
     // Área de sistema (16 setores): zeros ou o MBR/GPT fornecido.
-    let area = plan.options.system_area.as_deref().unwrap_or(&[]);
+    let area = plan.system_area.as_slice();
     if area.len() > 16 * SECTOR as usize {
         return Err(Error::InvalidName("a área de sistema excede 32 KiB".into()));
     }
@@ -543,7 +543,7 @@ pub(crate) fn write_image<W: Write>(
         write_file_data(&mut out, plan, idx, &mut buf)?;
     }
     out.expect_sector(plan.data_end, "fim dos dados")?;
-    out.put(&plan.options.trailing)?;
+    out.put(&plan.trailing)?;
     out.pad_to_sector()?;
     if let Some(at) = plan.udf.as_ref().and_then(|u| u.avdp2) {
         out.expect_sector(at, "âncora UDF final")?;

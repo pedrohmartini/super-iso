@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Planejamento do layout: decide onde cada estrutura e cada arquivo vai ficar.
 
+use super::hybrid;
 use super::names;
 use super::rockridge::{self, Su};
 use super::tree::{Attrs, DirNode, Node, Source};
@@ -118,6 +119,9 @@ pub(crate) struct Plan {
     pub ce_lba: u32,
     pub ce_data: Vec<u8>,
     pub udf: Option<UdfPlan>,
+    /// Conteúdo final dos primeiros 32 KiB (vazio = zeros) e da parte final.
+    pub system_area: Vec<u8>,
+    pub trailing: Vec<u8>,
     /// Setor logo após o último dado de arquivo.
     pub data_end: u32,
     pub total_sectors: u32,
@@ -598,7 +602,18 @@ impl Plan {
                 .ok_or_else(too_large)?;
         }
         let data_end = cursor;
-        let trailing = sectors_for(options.trailing.len() as u64);
+        let trailing_len = match &options.hybrid {
+            Some(h) if h.mode == hybrid::HybridMode::Gpt => {
+                if !options.trailing.is_empty() {
+                    return Err(Error::InvalidName(
+                        "o GPT híbrido gera a parte final sozinho".into(),
+                    ));
+                }
+                hybrid::GPT_TRAILING_BYTES
+            }
+            _ => options.trailing.len(),
+        };
+        let trailing = sectors_for(trailing_len as u64);
         cursor = cursor.checked_add(trailing).ok_or_else(too_large)?;
         // Segunda âncora UDF no último setor (só quando não há parte final preservada).
         let avdp2 = (options.udf && trailing == 0).then(|| {
@@ -616,8 +631,33 @@ impl Plan {
             dir_count: dirs.len() as u32,
         });
 
+        let mut system_area = options.system_area.clone().unwrap_or_default();
+        let mut trailing_bytes = options.trailing.clone();
+        if let Some(h) = &options.hybrid {
+            let find = |id: u8| {
+                boot.iter()
+                    .find(|b| b.platform_id == id)
+                    .map(|b| (files[b.file].lba, files[b.file].size))
+            };
+            let seed = format!("{}-{}-{}", options.volume_id, now, cursor);
+            let head = hybrid::generate(
+                h,
+                &hybrid::Layout {
+                    total_sectors: cursor,
+                    data_end,
+                    bios: find(crate::boot::Platform::X86.id()),
+                    efi: find(crate::boot::Platform::Efi.id()),
+                    seed: &seed,
+                },
+            )?;
+            system_area = head.system_area;
+            trailing_bytes = head.trailing;
+        }
+
         Ok(Plan {
             options: options.clone(),
+            system_area,
+            trailing: trailing_bytes,
             timestamp: options.timestamp.unwrap_or(now),
             dirs,
             files,

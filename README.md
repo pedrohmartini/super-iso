@@ -22,7 +22,7 @@ ISO original no lugar**: as edições acontecem numa árvore virtual e o resulta
 | Gravação atômica com verificação (arquivo temporário → conferência → `rename`) | ✅ |
 | **Rock Ridge** (leitura e gravação: nomes longos, permissões, dono, links simbólicos) | ✅ |
 | **Gravar UDF** 1.02 ("UDF bridge" das ISOs do Windows, arquivos > 4 GiB): `build --udf` | ✅ |
-| Gerar MBR/GPT híbrido (hoje só aceita `--system-area` pronto) | ⬜ |
+| Gerar MBR/GPT híbrido do zero (`build --hybrid mbr` ou `gpt`, com código de MBR do isolinux embutido) | ✅ |
 | **Editar ISO existente** (`edit`: adicionar, remover, mover) em ISO9660/Joliet | ✅ |
 | Preservar boot BIOS/UEFI e MBR/GPT híbrido ao editar | ✅ |
 | Editar ISOs com Rock Ridge (Debian, Ubuntu, pfSense) sem perder nomes e permissões | ✅ |

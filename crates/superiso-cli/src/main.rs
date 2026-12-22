@@ -2,8 +2,8 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use iso_core::{
-    BootImage, BootInfo, BuildOptions, DateTime, EditOptions, Entry, Iso, IsoBuilder, IsoEditor,
-    IsoLevel, Namespace, Platform, Source, mbr_type_name,
+    BootImage, BootInfo, BuildOptions, DateTime, EditOptions, Entry, HybridMode, HybridOptions,
+    Iso, IsoBuilder, IsoEditor, IsoLevel, MbrCode, Namespace, Platform, Source, mbr_type_name,
 };
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, IsTerminal, Write};
@@ -33,6 +33,14 @@ enum Ns {
     RockRidge,
     /// UDF (ISOs do Windows)
     Udf,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Hybrid {
+    /// Tabela MBR com a ISO e a imagem EFI
+    Mbr,
+    /// MBR protetivo + GPT (UEFI moderno)
+    Gpt,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -81,9 +89,16 @@ enum Command {
         /// Grava a "boot info table" na imagem BIOS (isolinux)
         #[arg(long)]
         boot_info_table: bool,
-        /// Arquivo de até 32 KiB para os primeiros setores (ex.: MBR híbrido)
-        #[arg(long, value_name = "ARQUIVO")]
+        /// Arquivo de até 32 KiB para os primeiros setores (ex.: MBR híbrido pronto)
+        #[arg(long, value_name = "ARQUIVO", conflicts_with = "hybrid")]
         system_area: Option<PathBuf>,
+        /// Gera o MBR/GPT para a ISO poder ser gravada direto num pendrive (dd)
+        #[arg(long, value_enum)]
+        hybrid: Option<Hybrid>,
+        /// Código de boot do MBR (até 432 bytes, ex.: isohdpfx.bin ou boot_hybrid.img).
+        /// Padrão com --boot-info-table: o código do isolinux embutido
+        #[arg(long, value_name = "ARQUIVO", requires = "hybrid")]
+        mbr_code: Option<PathBuf>,
         /// Data fixa em segundos Unix (imagens reproduzíveis); também lê SOURCE_DATE_EPOCH
         #[arg(long)]
         timestamp: Option<i64>,
@@ -215,6 +230,8 @@ fn run() -> Result<()> {
             boot_load_size,
             boot_info_table,
             system_area,
+            hybrid,
+            mbr_code,
             timestamp,
             no_verify,
             force,
@@ -231,6 +248,8 @@ fn run() -> Result<()> {
             boot_load_size,
             boot_info_table,
             system_area,
+            hybrid,
+            mbr_code,
             timestamp,
             no_verify,
             force,
@@ -387,6 +406,8 @@ struct BuildArgs {
     boot_load_size: Option<u16>,
     boot_info_table: bool,
     system_area: Option<PathBuf>,
+    hybrid: Option<Hybrid>,
+    mbr_code: Option<PathBuf>,
     timestamp: Option<i64>,
     no_verify: bool,
     force: bool,
@@ -426,6 +447,25 @@ fn build(a: &BuildArgs) -> Result<()> {
         .as_ref()
         .map(|p| fs::read(p).with_context(|| format!("não foi possível ler {}", p.display())))
         .transpose()?;
+    let hybrid = a
+        .hybrid
+        .map(|mode| -> Result<HybridOptions> {
+            let mbr_code = match &a.mbr_code {
+                Some(p) => MbrCode::Custom(
+                    fs::read(p).with_context(|| format!("não foi possível ler {}", p.display()))?,
+                ),
+                None if a.boot_bios.is_some() && a.boot_info_table => MbrCode::Isolinux,
+                None => MbrCode::None,
+            };
+            Ok(HybridOptions {
+                mode: match mode {
+                    Hybrid::Mbr => HybridMode::Mbr,
+                    Hybrid::Gpt => HybridMode::Gpt,
+                },
+                mbr_code,
+            })
+        })
+        .transpose()?;
     let mut builder = IsoBuilder::new(BuildOptions {
         volume_id: a.volume_id.clone(),
         joliet: !a.no_joliet,
@@ -438,6 +478,7 @@ fn build(a: &BuildArgs) -> Result<()> {
         },
         timestamp,
         system_area,
+        hybrid,
         ..BuildOptions::default()
     });
     let warnings = builder.add_dir_from_disk(&a.dir, "")?;

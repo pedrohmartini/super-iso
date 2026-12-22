@@ -8,6 +8,7 @@ pub(crate) mod remap;
 
 pub(crate) use eltorito::read_catalog;
 pub use eltorito::{BootEntry, BootMedia, ElTorito, Platform};
+pub(crate) use hybrid::crc32 as hybrid_crc32;
 pub(crate) use hybrid::read_hybrid;
 pub use hybrid::{Gpt, GptPartition, Hybrid, Mbr, MbrPartition, mbr_type_name};
 

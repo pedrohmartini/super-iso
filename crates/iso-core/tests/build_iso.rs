@@ -4,8 +4,8 @@
 //! por ferramentas independentes (`isovfy`, `isoinfo`, `xorriso`).
 
 use iso_core::{
-    Attrs, BootImage, BuildOptions, DateTime, Iso, IsoBuilder, IsoLevel, Namespace, Platform,
-    Source,
+    Attrs, BootImage, BuildOptions, DateTime, HybridMode, HybridOptions, Iso, IsoBuilder, IsoLevel,
+    MbrCode, Namespace, Platform, Source,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -734,4 +734,126 @@ impl std::io::Write for BoundedSink<'_> {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+fn hybrid_image(mode: HybridMode, code: MbrCode) -> Vec<u8> {
+    let mut files = BTreeMap::new();
+    files.insert("boot/boot.bin".to_string(), vec![0x90; 4096]);
+    files.insert("efi/efi.img".to_string(), vec![0u8; 64 * 1024]);
+    files.insert("depois.bin".to_string(), payload(300_000, 7));
+    let mut b = build(
+        &files,
+        BuildOptions {
+            hybrid: Some(HybridOptions {
+                mode,
+                mbr_code: code,
+            }),
+            ..opts()
+        },
+    );
+    b.set_boot(vec![
+        BootImage {
+            path: "boot/boot.bin".into(),
+            platform: Platform::X86,
+            load_size: Some(4),
+            boot_info_table: false,
+            grub2_boot_info: false,
+        },
+        BootImage {
+            path: "efi/efi.img".into(),
+            platform: Platform::Efi,
+            load_size: None,
+            boot_info_table: false,
+            grub2_boot_info: false,
+        },
+    ]);
+    to_bytes(&b)
+}
+
+#[test]
+fn hybrid_mbr_is_generated_and_matches_el_torito() {
+    let bytes = hybrid_image(HybridMode::Mbr, MbrCode::Isolinux);
+    let mut iso = Iso::open(Cursor::new(bytes.clone())).unwrap();
+    let boot = iso.boot_info().unwrap();
+    let el = boot.el_torito.clone().unwrap();
+    let mbr = boot.hybrid.mbr.clone().unwrap();
+    assert!(mbr.bootcode_present && boot.hybrid.gpt.is_none());
+    assert_eq!(mbr.partitions.len(), 2);
+    assert!(mbr.partitions[0].active && mbr.partitions[0].kind == 0x83);
+    assert_eq!(
+        u64::from(mbr.partitions[0].sector_count) * 512,
+        bytes.len() as u64
+    );
+    assert_eq!(mbr.partitions[1].kind, 0xef);
+    assert_eq!(
+        u64::from(mbr.partitions[1].start_lba),
+        u64::from(el.entries[1].load_lba) * 4
+    );
+    // O código de MBR lê o setor da imagem BIOS (em setores de 512 bytes) daqui.
+    let lba = u64::from_le_bytes(bytes[432..440].try_into().unwrap());
+    assert_eq!(lba, u64::from(el.entries[0].load_lba) * 4);
+    assert_eq!(&bytes[510..512], &[0x55, 0xaa]);
+}
+
+#[test]
+fn hybrid_gpt_has_valid_crcs_backup_and_no_overlap() {
+    let bytes = hybrid_image(HybridMode::Gpt, MbrCode::None);
+    let mut iso = Iso::open(Cursor::new(bytes.clone())).unwrap();
+    let boot = iso.boot_info().unwrap();
+    let gpt = boot.hybrid.gpt.clone().unwrap();
+    assert!(gpt.crc_ok);
+    assert!(
+        gpt.partitions
+            .iter()
+            .any(|p| p.type_name == Some("EFI System"))
+    );
+    let mut ranges: Vec<_> = gpt
+        .partitions
+        .iter()
+        .map(|p| (p.first_lba, p.last_lba))
+        .collect();
+    ranges.sort_unstable();
+    for w in ranges.windows(2) {
+        assert!(w[0].1 < w[1].0, "partições se sobrepõem: {ranges:?}");
+    }
+    let total = bytes.len() as u64 / 512;
+    // Cabeçalho de reserva no último setor, apontando para o primário.
+    let last = &bytes[(total as usize - 1) * 512..];
+    assert_eq!(&last[..8], b"EFI PART");
+    assert_eq!(
+        u64::from_le_bytes(last[24..32].try_into().unwrap()),
+        total - 1
+    );
+    assert_eq!(u64::from_le_bytes(last[32..40].try_into().unwrap()), 1);
+    // Mesma tabela de entradas nas duas cópias.
+    let backup_entries = u64::from_le_bytes(last[72..80].try_into().unwrap()) as usize;
+    assert_eq!(
+        &bytes[1024..1024 + 128 * 128],
+        &bytes[backup_entries * 512..backup_entries * 512 + 128 * 128]
+    );
+    // O MBR protetivo cobre o disco.
+    assert_eq!(bytes[446 + 4], 0xee);
+    if have("xorriso") {
+        let tmp = std::env::temp_dir().join(format!("superiso-hybrid-{}.iso", std::process::id()));
+        fs::write(&tmp, &bytes).unwrap();
+        let out = Command::new("xorriso")
+            .args(["-indev"])
+            .arg(&tmp)
+            .args(["-report_system_area", "plain"])
+            .output()
+            .unwrap();
+        let _ = fs::remove_file(&tmp);
+        let text = String::from_utf8_lossy(&out.stdout).to_string()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(text.contains("GPT lba range"), "{text}");
+        assert!(text.contains("EFI System"), "{text}");
+    }
+}
+
+#[test]
+fn hybrid_gpt_still_reads_back_as_iso() {
+    let bytes = hybrid_image(HybridMode::Gpt, MbrCode::None);
+    let mut iso = Iso::open(Cursor::new(bytes)).unwrap();
+    let files = read_all(&mut iso);
+    assert_eq!(files["depois.bin"], payload(300_000, 7));
 }

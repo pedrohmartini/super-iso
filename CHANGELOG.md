@@ -13,6 +13,8 @@ nova, **PATCH** para correção. A versão fica no `Cargo.toml`; cada release ga
   acima de 4 GiB em várias extensões.
 - Rock Ridge: leitura (nomes longos, permissões, dono, links simbólicos, diretórios
   movidos) e gravação, inclusive com `superiso build --rock-ridge` a partir de uma pasta.
+- `build --hybrid mbr|gpt`: gera o MBR ou o GPT híbrido (com cópia de reserva) para a ISO
+  iniciar em BIOS e UEFI quando gravada num pendrive; `--mbr-code` troca o código de boot.
 - `ls -l` mostra permissões e destino dos links; `--names rockridge`.
 - `cat` não mostra mais "Broken pipe" ao ser usado com `| head`.
 
