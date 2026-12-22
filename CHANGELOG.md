@@ -6,6 +6,8 @@ nova, **PATCH** para correção. A versão fica no `Cargo.toml`; cada release ga
 
 ## [Não lançado]
 
+## [0.2.0] — 2026-12-21
+
 - Comando `edit`: adiciona, remove, move e substitui arquivos de uma ISO existente
   (ISO9660/Joliet/Rock Ridge), mantendo o boot BIOS/UEFI e o MBR/GPT híbrido. Recusa ISOs
   com UDF 2.50+ (partição de metadados/VAT).
